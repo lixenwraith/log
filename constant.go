@@ -47,8 +47,9 @@ const (
 const (
 	// Threshold for triggering reactive disk check
 	reactiveCheckThresholdBytes int64 = 10 * 1024 * 1024
-	// Size multiplier for KB, MB
+	// Size multiplier for KB, MB: decimal units throughout
 	sizeMultiplier = 1000
+	bytesPerMB     = sizeMultiplier * sizeMultiplier
 )
 
 // Timers

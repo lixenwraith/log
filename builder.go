@@ -1,6 +1,7 @@
 package log
 
 import (
+	"errors"
 	"math"
 	"slices"
 
@@ -8,9 +9,8 @@ import (
 )
 
 // Builder provides a fluent API for building logger configurations
-// It wraps a Config instance and provides chainable methods for setting values
 type Builder struct {
-	err     error // Accumulate errors for deferred handling
+	err     error // every setter's error, reported by Build
 	cfg     *Config
 	ctxTag  string
 	ctxVals []string
@@ -36,10 +36,7 @@ func (b *Builder) Build() (*Logger, error) {
 		return nil, b.err
 	}
 
-	// Create a new logger
 	logger := NewLogger()
-
-	// Apply the built configuration, handling all initialization and validation
 	if err := logger.ApplyConfig(b.cfg); err != nil {
 		return nil, err
 	}
@@ -58,12 +55,9 @@ func (b *Builder) Level(level int64) *Builder {
 
 // LevelString sets the log level from a string
 func (b *Builder) LevelString(level string) *Builder {
-	if b.err != nil {
-		return b
-	}
 	levelVal, err := Level(level)
 	if err != nil {
-		b.err = err
+		b.err = errors.Join(b.err, err)
 		return b
 	}
 	b.cfg.Level = levelVal
@@ -114,8 +108,8 @@ func (b *Builder) MaxSizeKB(size int64) *Builder {
 
 // MaxSizeMB sets the maximum log file size in MB
 func (b *Builder) MaxSizeMB(size int64) *Builder {
-	if size < 0 || size > math.MaxInt64/(sizeMultiplier*sizeMultiplier) {
-		b.err = fmtErrorf("size in MB is out of range: %d", size)
+	if size < 0 || size > math.MaxInt64/bytesPerMB {
+		b.err = errors.Join(b.err, fmtErrorf("size in MB is out of range: %d", size))
 		return b
 	}
 	b.cfg.MaxSizeKB = size * sizeMultiplier
@@ -166,8 +160,8 @@ func (b *Builder) MaxTotalSizeKB(size int64) *Builder {
 
 // MaxTotalSizeMB sets the maximum total size of all log files in MB
 func (b *Builder) MaxTotalSizeMB(size int64) *Builder {
-	if size < 0 || size > math.MaxInt64/(sizeMultiplier*sizeMultiplier) {
-		b.err = fmtErrorf("size in MB is out of range: %d", size)
+	if size < 0 || size > math.MaxInt64/bytesPerMB {
+		b.err = errors.Join(b.err, fmtErrorf("size in MB is out of range: %d", size))
 		return b
 	}
 	b.cfg.MaxTotalSizeKB = size * sizeMultiplier
@@ -182,8 +176,8 @@ func (b *Builder) MinDiskFreeKB(size int64) *Builder {
 
 // MinDiskFreeMB sets the minimum required free disk space in MB
 func (b *Builder) MinDiskFreeMB(size int64) *Builder {
-	if size < 0 || size > math.MaxInt64/(sizeMultiplier*sizeMultiplier) {
-		b.err = fmtErrorf("size in MB is out of range: %d", size)
+	if size < 0 || size > math.MaxInt64/bytesPerMB {
+		b.err = errors.Join(b.err, fmtErrorf("size in MB is out of range: %d", size))
 		return b
 	}
 	b.cfg.MinDiskFreeKB = size * sizeMultiplier
@@ -268,20 +262,3 @@ func (b *Builder) EnableConsole(enable bool) *Builder {
 	b.cfg.EnableConsole = enable
 	return b
 }
-
-// Example usage:
-// logger, err := log.NewBuilder().
-//	Directory("/var/log/app").
-//	LevelString("debug").
-//	Format("json").
-//	BufferSize(4096).
-//	EnableConsole(true).
-//	Build()
-//
-// if err == nil {
-//
-//	 defer logger.Shutdown()
-//	 if err := logger.Start(); err != nil { return }
-//	 logger.Info("Logger initialized successfully")
-//
-// }

@@ -137,9 +137,6 @@ func (c *Config) Validate() error {
 	if c.EnableFile && strings.TrimSpace(c.Directory) == "" {
 		return fmtErrorf("directory cannot be empty when file output is enabled")
 	}
-	if c.Level == levelOff {
-		return fmtErrorf("level is reserved for disabling emission")
-	}
 
 	if c.Format != "txt" && c.Format != "json" && c.Format != "raw" {
 		return fmtErrorf("invalid format: '%s' (use txt, json, or raw)", c.Format)
@@ -230,6 +227,11 @@ func (c *Config) Validate() error {
 			c.HeartbeatIntervalS)
 	}
 
+	if c.RetentionPeriodHrs > 0 && c.RetentionCheckMins <= 0 {
+		return fmtErrorf("retention_check_mins must be positive when retention is enabled: %v",
+			c.RetentionCheckMins)
+	}
+
 	return nil
 }
 
@@ -239,14 +241,13 @@ func applyConfigField(cfg *Config, key, value string) error {
 	switch key {
 	// Basic settings
 	case "level":
-		// Special handling: accept both numeric and named values
+		// A number or a level name
 		if numVal, err := strconv.ParseInt(value, 10, 64); err == nil {
 			cfg.Level = numVal
 		} else {
-			// Try parsing as named level
 			levelVal, err := Level(value)
 			if err != nil {
-				return fmtErrorf("invalid level value '%s': %w", value, err)
+				return err
 			}
 			cfg.Level = levelVal
 		}
