@@ -20,7 +20,7 @@ if err := logger.ApplyConfigString("extension=txt", "format=txt"); err != nil {
 }
 ```
 
-`ApplyConfig` copies the configuration; the caller may change it afterwards. A failed validation, directory creation or file open leaves the configuration in force unchanged. On a started logger, a change to a key marked *restart* below drains the accepted records with the old configuration and file, then starts the processor again; the other keys apply at once.
+`ApplyConfig` copies the configuration; the caller may change it afterwards. A failed validation, directory creation or file open leaves the configuration in force unchanged. On a started logger, a change to a key marked *restart* below drains the accepted records with the old configuration and file, waiting up to 5 s, then starts the processor again; the other keys apply at once.
 
 Validation: names and extensions are filename components, without path separators or NUL, and an extension has no leading dot. The queue holds 1 to 1,048,576 records. Numeric settings are checked for byte-count and duration overflow, and a positive fractional retention setting must be at least one nanosecond. Sizes are decimal: 1 KB = 1,000 bytes, 1 MB = 1,000 KB.
 

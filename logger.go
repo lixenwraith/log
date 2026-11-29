@@ -158,7 +158,8 @@ func (l *Logger) applyConfig(cfg *Config) error {
 	// same: the new file may be what recovers from that failure.
 	if needsRestart || wasStarted && needsNewFile {
 		needsRestart = true
-		if err := l.stopLocked(); err != nil {
+		wait := max(restartWaitTime, 2*time.Duration(oldCfg.FlushIntervalMs)*time.Millisecond)
+		if err := l.stopLocked(wait); err != nil {
 			if !l.state.ProcessorExited.Load() {
 				if newFile != nil {
 					_ = newFile.Close()
