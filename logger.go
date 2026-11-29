@@ -2,7 +2,6 @@ package log
 
 import (
 	"errors"
-	"fmt"
 	"io"
 	"maps"
 	"math"
@@ -74,12 +73,12 @@ func NewLogger() *Logger {
 // This is the primary way applications should configure the logger
 func (l *Logger) ApplyConfig(cfg *Config) error {
 	if cfg == nil {
-		return fmt.Errorf("log: configuration cannot be nil")
+		return fmtErrorf("configuration cannot be nil")
 	}
 
 	cfg = cfg.Clone()
 	if err := cfg.Validate(); err != nil {
-		return fmt.Errorf("log: invalid configuration: %w", err)
+		return err
 	}
 
 	l.initMu.Lock()
@@ -95,26 +94,22 @@ func (l *Logger) ApplyConfigString(overrides ...string) error {
 	defer l.initMu.Unlock()
 	cfg := l.getConfig().Clone()
 
-	var errors []error
-
+	var errs []error
 	for _, override := range overrides {
 		key, value, err := parseKeyValue(override)
-		if err != nil {
-			errors = append(errors, err)
-			continue
+		if err == nil {
+			err = applyConfigField(cfg, key, value)
 		}
-
-		if err := applyConfigField(cfg, key, value); err != nil {
-			errors = append(errors, err)
+		if err != nil {
+			errs = append(errs, err)
 		}
 	}
-
-	if len(errors) > 0 {
-		return combineConfigErrors(errors)
+	if len(errs) > 0 {
+		return combineConfigErrors(errs)
 	}
 
 	if err := cfg.Validate(); err != nil {
-		return fmtErrorf("invalid configuration: %w", err)
+		return err
 	}
 	return l.applyConfig(cfg)
 }
@@ -152,21 +147,25 @@ func (l *Logger) applyConfig(cfg *Config) error {
 		}
 		if needsNewFile {
 			var err error
-			newFile, err = openLogFile(cfg)
-			if err != nil {
-				return fmtErrorf("failed to create log file: %w", err)
+			if newFile, err = openLogFile(cfg); err != nil {
+				return err
 			}
 		}
 	}
 
 	// Drain with the old configuration and file before publishing the new one.
+	// A processor that exited with its last sync failed is restarted all the
+	// same: the new file may be what recovers from that failure.
 	if needsRestart || wasStarted && needsNewFile {
 		needsRestart = true
 		if err := l.stopLocked(); err != nil {
-			if newFile != nil {
-				_ = newFile.Close()
+			if !l.state.ProcessorExited.Load() {
+				if newFile != nil {
+					_ = newFile.Close()
+				}
+				return err
 			}
-			return fmtErrorf("failed to stop processor for restart: %w", err)
+			l.internalLog("restarting after a failed sync of the old file: %v\n", err)
 		}
 	}
 
@@ -194,12 +193,9 @@ func (l *Logger) applyConfig(cfg *Config) error {
 	l.state.TraceDepth.Store(cfg.TraceDepth)
 	l.state.IsInitialized.Store(true)
 	l.state.ShutdownCalled.Store(false)
-	// A running processor may have just reported an output failure. A hot
-	// configuration update must not revive its invalid file handle.
-	if !wasStarted || needsRestart {
-		l.state.LoggerDisabled.Store(false)
-		l.state.DiskFullLogged.Store(false)
-	}
+	l.state.LoggerDisabled.Store(false)
+	// The new limits are checked afresh, and a failure then is a new episode
+	l.state.DiskFullLogged.Store(false)
 	l.state.DiskStatusOK.Store(true)
 	l.refreshLevelGate()
 	if needsRestart {
@@ -443,19 +439,18 @@ func (l *Logger) Flags() int64 {
 	return l.state.Flags.Load()
 }
 
-// Dropped is how many records were lost since the logger was made: refused by
-// a full queue or a stopped logger, or failed at the output. It is the PROC
-// heartbeat's total_dropped_logs, for hosts that count what never arrived.
+// Dropped is how many records were lost since the logger was made: refused by a
+// full queue or a stop under way, or failed at the output. Records logged while
+// stopped are not counted. It is the PROC heartbeat's total_dropped_logs.
 func (l *Logger) Dropped() uint64 {
 	return l.state.TotalDroppedLogs.Load()
 }
 
 // LogContext emits a record with caller-supplied context and explicit flags
 func (l *Logger) LogContext(ctx Context, flags, level, depth int64, args ...any) {
-	if !l.Enabled(level) {
-		return
+	if l.Enabled(level) {
+		l.emit(ctx, flags, level, depth, args)
 	}
-	l.emit(ctx, flags, level, depth, args)
 }
 
 // spawn runs fn via the configured launcher; the default is a bare goroutine
@@ -540,48 +535,63 @@ func (l *Logger) Error(args ...any) {
 
 // DebugTrace logs a debug message with function call trace
 func (l *Logger) DebugTrace(depth int, args ...any) {
-	l.LogContext(Context{}, l.getFlags(), LevelDebug, int64(depth), args...)
+	if l.Enabled(LevelDebug) {
+		l.emit(Context{}, l.getFlags(), LevelDebug, int64(depth), args)
+	}
 }
 
 // InfoTrace logs an info message with function call trace
 func (l *Logger) InfoTrace(depth int, args ...any) {
-	l.LogContext(Context{}, l.getFlags(), LevelInfo, int64(depth), args...)
+	if l.Enabled(LevelInfo) {
+		l.emit(Context{}, l.getFlags(), LevelInfo, int64(depth), args)
+	}
 }
 
 // WarnTrace logs a warning message with function call trace
 func (l *Logger) WarnTrace(depth int, args ...any) {
-	l.LogContext(Context{}, l.getFlags(), LevelWarn, int64(depth), args...)
+	if l.Enabled(LevelWarn) {
+		l.emit(Context{}, l.getFlags(), LevelWarn, int64(depth), args)
+	}
 }
 
 // ErrorTrace logs an error message with function call trace
 func (l *Logger) ErrorTrace(depth int, args ...any) {
-	l.LogContext(Context{}, l.getFlags(), LevelError, int64(depth), args...)
+	if l.Enabled(LevelError) {
+		l.emit(Context{}, l.getFlags(), LevelError, int64(depth), args)
+	}
 }
 
 // Log writes a timestamp-only record without level information
 func (l *Logger) Log(args ...any) {
-	l.LogContext(Context{}, FlagShowTimestamp|FlagNoLevel, LevelInfo, 0, args...)
+	if l.Enabled(LevelInfo) {
+		l.emit(Context{}, FlagShowTimestamp|FlagNoLevel, LevelInfo, 0, args)
+	}
 }
 
 // Message writes a plain record without timestamp or level info
 func (l *Logger) Message(args ...any) {
-	l.LogContext(Context{}, FlagNoTimestamp|FlagNoLevel, LevelInfo, 0, args...)
+	if l.Enabled(LevelInfo) {
+		l.emit(Context{}, FlagNoTimestamp|FlagNoLevel, LevelInfo, 0, args)
+	}
 }
 
 // LogTrace writes a timestamp record with call trace but no level info
 func (l *Logger) LogTrace(depth int, args ...any) {
-	l.LogContext(Context{}, FlagShowTimestamp|FlagNoLevel, LevelInfo, int64(depth), args...)
+	if l.Enabled(LevelInfo) {
+		l.emit(Context{}, FlagShowTimestamp|FlagNoLevel, LevelInfo, int64(depth), args)
+	}
 }
 
 // LogStructured logs a message with structured fields as proper JSON
 func (l *Logger) LogStructured(level int64, message string, fields map[string]any) {
-	if !l.Enabled(level) {
-		return
+	if l.Enabled(level) {
+		l.emit(Context{}, l.getFlags()|FlagStructuredJSON, level, 0, []any{message, maps.Clone(fields)})
 	}
-	l.LogContext(Context{}, l.getFlags()|FlagStructuredJSON, level, 0, message, maps.Clone(fields))
 }
 
 // Write outputs raw, unformatted data ignoring configured format and sanitization
 func (l *Logger) Write(args ...any) {
-	l.LogContext(Context{}, FlagRaw, LevelInfo, 0, args...)
+	if l.Enabled(LevelInfo) {
+		l.emit(Context{}, FlagRaw, LevelInfo, 0, args)
+	}
 }
