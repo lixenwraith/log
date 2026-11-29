@@ -60,7 +60,7 @@ Choose context keys distinct from `time`, `level`, `trace`, `message` and `field
 - `json`: one object per line, shown above
 - `raw`, the default: the arguments space-separated with no metadata and no newline, for a host that frames its own output; `Write` produces the same while also bypassing sanitization
 
-The format adds no escaping to txt values beyond quoting: with `sanitization=raw`, the default, a newline in a value starts a new line. Set `sanitization=txt` to hex-encode control characters, see [formatting](formatting.md).
+Like json, txt escapes after the sanitization policy: a quoted value escapes `"`, `\` and control characters as a JSON string does, so a record is one line whatever the policy. `sanitization=txt` hex-encodes non-printable runes before that, see [formatting](formatting.md).
 
 ## Traces
 

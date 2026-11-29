@@ -490,7 +490,7 @@ func (f *Formatter) appendTxt(dst []byte, ctx Context, flags int64, timestamp ti
 
 	if flags&FlagShowTimestamp != 0 {
 		var stamp [128]byte
-		dst = f.sanitizer.AppendSanitize(dst, string(timestamp.AppendFormat(stamp[:0], f.timestampFormat)))
+		dst = controlEscape.AppendSanitize(dst, f.sanitizer.Sanitize(string(timestamp.AppendFormat(stamp[:0], f.timestampFormat))))
 		needsSpace = true
 	}
 
@@ -528,7 +528,7 @@ func (f *Formatter) appendTxt(dst []byte, ctx Context, flags int64, timestamp ti
 		if needsSpace {
 			dst = append(dst, ' ')
 		}
-		dst = f.sanitizer.AppendSanitize(dst, trace)
+		dst = controlEscape.AppendSanitize(dst, f.sanitizer.Sanitize(trace))
 		needsSpace = true
 	}
 
@@ -552,6 +552,10 @@ func (f *Formatter) appendTxt(dst []byte, ctx Context, flags int64, timestamp ti
 	dst = append(dst, '\n')
 	return dst
 }
+
+// controlEscape is txt's transport for the timestamp and trace, never quoted:
+// their control characters are escaped as in a quoted value
+var controlEscape = sanitizer.New().Rule(sanitizer.FilterControl, sanitizer.TransformJSONEscape)
 
 // maxKeptBuffer bounds the buffer a buffered call leaves for the next: a rare
 // large record's is not held for the formatter's life

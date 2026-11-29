@@ -60,13 +60,20 @@ A configured sanitizer is immutable: `Sanitize` and `AppendSanitize` are safe fo
 
 `NewSerializer(format, s)` writes values for a format: `WriteString` sanitizes and then quotes as the format needs, `WriteNumber`, `WriteBool`, `WriteNil`, `WriteComplex`, and `WriteJSON`, which marshals with `encoding/json` and sanitizes every string in the result, object keys included.
 
-## JSON Escaping
+## Transport Escaping
 
-The sanitizer transforms content; JSON string escaping is transport, applied afterwards whatever the policy, so the output is always valid JSON. Multi-byte UTF-8 passes unescaped, and keys and custom timestamp layouts are escaped too.
+The sanitizer transforms content; the txt and json formats then apply their transport encoding whatever the policy, so a value can never break its record. Malformed UTF-8 is replaced, and multi-byte UTF-8 passes unescaped.
 
-- `format=json` with `sanitization=raw`: recommended, transport escaping only
-- with `sanitization=txt`: non-printable runes appear as `<XX>` inside the strings
-- with `sanitization=json`: escapes twice, a newline becomes a visible `\\n`
-- `FlagStructuredJSON`: the fields map is marshaled with `encoding/json`, value types and sorted keys kept; a marshal failure, non-finite floats among them, becomes a `fields._marshal_error` string
+- `json`: every string is a JSON string, keys and custom timestamp layouts included, so the output is always valid JSON
+- `txt`: a value or key with spaces, quotes, shell or syntax characters, or control characters is quoted, and inside the quotes `"`, `\` and control characters are escaped as JSON escapes them: a quoted txt value is a valid JSON string. The timestamp and trace are never quoted, and have their control characters escaped the same way. A txt record is one line
+- `raw`: no transport encoding; the policy's output is written as it is
+
+Policies over the transport, shown for json and alike for txt:
+
+- `sanitization=raw`: recommended, transport escaping only
+- `sanitization=txt`: non-printable runes appear as `<XX>` inside the strings
+- `sanitization=json`: escapes twice, a newline becomes a visible `\\n`
+
+In json, `FlagStructuredJSON` marshals the fields map with `encoding/json`, keeping value types and sorted keys; a marshal failure, non-finite floats among them, becomes a `fields._marshal_error` string.
 
 A content policy can make distinct keys equal; choose keys that differ in more than the characters it rewrites.

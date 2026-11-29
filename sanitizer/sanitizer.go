@@ -283,24 +283,19 @@ func NewSerializer(format string, san *Sanitizer) *Serializer {
 	}
 }
 
-// WriteString writes a string with format-specific handling.
-// Layering: the sanitizer runs first as a content transform;
-// json transport escaping is always applied last, guaranteeing valid JSON output regardless of policy.
+// WriteString writes a string with format-specific handling. The sanitizer
+// runs first as a content transform; the txt and json transport encodings run
+// last whatever the policy, so a value cannot break its record. Raw has none.
 func (se *Serializer) WriteString(buf *[]byte, s string) {
 	switch se.format {
 	case "raw":
 		*buf = append(*buf, se.sanitizer.Sanitize(s)...)
 
 	case "txt":
-		sanitized := se.sanitizer.Sanitize(s)
+		sanitized := normalizeUTF8(se.sanitizer.Sanitize(s))
 		if se.NeedsQuotes(sanitized) {
 			*buf = append(*buf, '"')
-			for i := 0; i < len(sanitized); i++ {
-				if sanitized[i] == '"' || sanitized[i] == '\\' {
-					*buf = append(*buf, '\\')
-				}
-				*buf = append(*buf, sanitized[i])
-			}
+			*buf = appendQuoted(*buf, sanitized)
 			*buf = append(*buf, '"')
 		} else {
 			*buf = append(*buf, sanitized...)
@@ -312,6 +307,20 @@ func (se *Serializer) WriteString(buf *[]byte, s string) {
 		*buf, _ = jsontext.AppendQuote(*buf, se.sanitizer.Sanitize(s))
 
 	}
+}
+
+// appendQuoted escapes the quote, the backslash and control characters as JSON
+// does, so a quoted txt value is a valid JSON string
+func appendQuoted(dst []byte, s string) []byte {
+	start := 0
+	for i, r := range s {
+		if r == '"' || r == '\\' || unicode.IsControl(r) {
+			dst = append(dst, s[start:i]...)
+			applyTransform(&dst, r, TransformJSONEscape)
+			start = i + utf8.RuneLen(r)
+		}
+	}
+	return append(dst, s[start:]...)
 }
 
 // WriteNumber writes a number; invalid JSON numbers are represented as strings.

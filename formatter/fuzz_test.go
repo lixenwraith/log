@@ -48,15 +48,19 @@ func FuzzFormatTextPolicy(f *testing.F) {
 	for _, s := range []string{"", "\n\r\x1b[31m", "\xff<00>\u0085", "a=b \"c\""} {
 		f.Add(s, s, s)
 	}
+	// Whatever the policy a txt record holds no control rune but its
+	// terminator; under PolicyTxt no other non-printable rune either
 	f.Fuzz(func(t *testing.T, value, key, layout string) {
-		fm := New(sanitizer.New().Policy(sanitizer.PolicyTxt)).Type("txt").TimestampFormat(layout).ContextKeys(key, key)
-		out := fm.AppendFormatCtx(nil, Context{Tag: value}, FlagDefault|FlagKV, testStamp, 0, value, []any{key, value})
-		if !bytes.HasSuffix(out, []byte{'\n'}) {
-			t.Fatal("missing terminator")
-		}
-		for _, r := range string(out[:len(out)-1]) {
-			if unicode.IsControl(r) || !unicode.IsPrint(r) {
-				t.Fatalf("unsafe rune %U in %q", r, out)
+		for _, policy := range []sanitizer.PolicyPreset{sanitizer.PolicyTxt, sanitizer.PolicyRaw} {
+			fm := New(sanitizer.New().Policy(policy)).Type("txt").TimestampFormat(layout).ContextKeys(key, key)
+			out := fm.AppendFormatCtx(nil, Context{Tag: value}, FlagDefault|FlagKV, testStamp, 0, value, []any{key, value})
+			if !bytes.HasSuffix(out, []byte{'\n'}) {
+				t.Fatal("missing terminator")
+			}
+			for _, r := range string(out[:len(out)-1]) {
+				if unicode.IsControl(r) || policy == sanitizer.PolicyTxt && !unicode.IsPrint(r) {
+					t.Fatalf("%s: unsafe rune %U in %q", policy, r, out)
+				}
 			}
 		}
 	})
