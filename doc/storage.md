@@ -8,12 +8,12 @@ logger.ApplyConfigString("max_size_kb=100000") // rotate at 100 MB
 
 1. Before each write, the logger checks whether the record would take the active file past `max_size_kb`. An empty file is never rotated, so a record larger than the limit gets a file of its own.
 2. It closes `{name}.{extension}` and renames it to `{name}_{YYMMDD}_{HHMMSS}[_N].{extension}`, the counter avoiding names already taken; a file already removed leaves nothing to archive.
-3. It opens a new active file.
+3. It opens a new active file, created with `file_mode` (0600 by default).
 4. A rotation that fails is reported once and tried again every 100 ms of record time: a file that could not be renamed is written on under its name, past its size; while none can be opened, records drop and are counted.
 
 For example `myapp.log` becomes `myapp_240115_143022.log`, then `myapp_240115_143022_1.log` on a collision. Periodic sync, `Flush`, `Stop` and `Shutdown` are the sync points; closing a file alone does not guarantee crash durability. Periodic sync runs only when the file was written since its last successful sync, so an idle logger makes no fsync calls.
 
-Every open of the log path keeps only a regular file and, on unix, never blocks on a FIFO. The first open, in `ApplyConfig`, follows a symlinked path; the reopens after a rotation or an external change do not.
+Every open of the log path keeps only a regular file and, on unix, never blocks on a FIFO. The first open, in `ApplyConfig`, follows a symlinked path unless `follow_symlinks` is off; the reopens after a rotation or an external change never do. A rotation therefore renames the symlink itself, which becomes the archive, and the new active file is a regular file in the directory.
 
 ## External Edits
 

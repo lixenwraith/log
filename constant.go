@@ -62,6 +62,9 @@ const (
 	// Record time between tries of a rotation that failed: until one succeeds
 	// records go to the file left under the path, or drop when none is
 	rotateRetryInterval = 100 * time.Millisecond
+	// Least wait of a restart from ApplyConfig for the old processor to drain:
+	// a restart that times out leaves the logger stopped, so it outlasts load
+	restartWaitTime = 5 * time.Second
 	// Factors to adjust check interval
 	adaptiveIntervalFactor float64 = 1.5 // Slow down
 	adaptiveSpeedUpFactor  float64 = 0.8 // Speed up

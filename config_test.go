@@ -80,6 +80,8 @@ func TestConfigValidate(t *testing.T) {
 		{"boundary trace depth", func(c *Config) { c.TraceDepth = 10 }, ""},
 		{"negative retention", func(c *Config) { c.RetentionPeriodHrs = -1 }, "retention settings cannot be negative"},
 		{"invalid heartbeat level", func(c *Config) { c.HeartbeatLevel = 4 }, "heartbeat_level must be between 0 and 3"},
+		{"file mode beyond permission bits", func(c *Config) { c.FileMode = 0o1600 }, "file_mode must be permission bits"},
+		{"file mode the owner cannot write", func(c *Config) { c.FileMode = 0o400 }, "file_mode must be permission bits"},
 		{
 			name:      "retention enabled without check interval",
 			modify:    func(c *Config) { c.RetentionPeriodHrs = 1; c.RetentionCheckMins = 0 },

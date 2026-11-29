@@ -3,6 +3,7 @@ package log
 import (
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -69,6 +70,27 @@ func TestStopReconfigureRestart(t *testing.T) {
 	content := readLog(t, tmpDir)
 	contains(t, content, `INFO "first message"`, "record from txt configuration")
 	contains(t, content, `"fields":["second message"]`, "record from json configuration")
+}
+
+// A restart from ApplyConfig waits out a drain far longer than Stop's default
+// timeout, rather than failing and leaving the logger stopped
+func TestRestartWaitsOutASlowDrain(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		l := NewLogger()
+		mustNoErr(t, l.ApplyConfig(DefaultConfig()), "ApplyConfig")
+		w := &blockedWriter{entered: make(chan struct{}), release: make(chan struct{})}
+		l.state.StdoutWriter.Store(&sink{w: w})
+		mustNoErr(t, l.Start(), "Start")
+		l.Info("slow")
+		<-w.entered
+		done := make(chan error, 1)
+		go func() { done <- l.ApplyConfigString("buffer_size=10") }()
+		synctest.Sleep(time.Second) // five times Stop's default of 200 ms
+		close(w.release)
+		mustNoErr(t, <-done, "restart")
+		isTrue(t, l.state.Started.Load(), "running again")
+		mustNoErr(t, l.Shutdown(time.Second), "Shutdown")
+	})
 }
 
 // TestLoggingOnStoppedLogger verifies records submitted while stopped are discarded.

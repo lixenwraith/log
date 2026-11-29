@@ -34,7 +34,7 @@ func FuzzSanitize(f *testing.F) {
 }
 
 func FuzzSerializerJSON(f *testing.F) {
-	for _, s := range []string{"", "\xff\xfe\x00", "a\"\\\nb", "\u0085", "世界"} {
+	for _, s := range []string{"", "\xff\xfe\x00", "a\"\\\nb", "\u0085", "世界", "\x7f\u2028"} {
 		f.Add(s, uint8(0))
 	}
 	f.Fuzz(func(t *testing.T, input string, policy uint8) {
@@ -48,6 +48,11 @@ func FuzzSerializerJSON(f *testing.F) {
 		data := out[len("prefix:"):]
 		if !utf8.Valid(data) || !json.Valid(data) {
 			t.Fatalf("invalid JSON string %q", data)
+		}
+		for _, r := range string(data) {
+			if unicode.IsControl(r) || r == '\u2028' || r == '\u2029' {
+				t.Fatalf("raw %U in %q", r, data)
+			}
 		}
 		var got, want string
 		if err := json.Unmarshal(data, &got); err != nil {
@@ -79,15 +84,21 @@ func TestSanitizerMalformedUTF8AndTransforms(t *testing.T) {
 	eq(t, string(out), `"a b"`, "nil sanitizer and unknown format")
 }
 
-func TestSerializerInvalidNumbers(t *testing.T) {
-	for _, input := range []string{"", "NaN", "+Inf", "-Inf", "01", "1,2", "null", "1\n", "1 "} {
-		var out []byte
-		NewSerializer("json", nil).WriteNumber(&out, input)
-		var got string
-		if err := json.Unmarshal(out, &got); err != nil {
-			t.Fatalf("%q must be represented as string: %q (%v)", input, out, err)
+// In every format a valid JSON number is written as is, anything else as a string
+func TestSerializerNumbers(t *testing.T) {
+	for _, format := range []string{"json", "txt", "raw"} {
+		se := NewSerializer(format, nil)
+		for _, input := range []string{"", "NaN", "+Inf", "-Inf", "01", "1,2", "null", "1\n", "1 "} {
+			var number, str []byte
+			se.WriteNumber(&number, input)
+			se.WriteString(&str, input)
+			eq(t, string(number), string(str), format+" invalid number "+input)
 		}
-		eq(t, got, input, "invalid number round trip")
+		for _, valid := range []string{"42", "-1.5e3"} {
+			var out []byte
+			se.WriteNumber(&out, valid)
+			eq(t, string(out), valid, format+" valid number "+valid)
+		}
 	}
 }
 
@@ -131,7 +142,7 @@ func FuzzIndexAgreesWithRules(f *testing.F) {
 		}
 		quotes := input == ""
 		for _, r := range input {
-			quotes = quotes || unicode.IsSpace(r) || !unicode.IsPrint(r) || strings.ContainsRune("\"'\\$`!&|;()<>*?[]{}~#%=", r)
+			quotes = quotes || unicode.IsSpace(r) || !unicode.IsPrint(r) || r == utf8.RuneError || strings.ContainsRune("\"'\\$`!&|;()<>*?[]{}~#%=", r)
 		}
 		if got := NewSerializer("txt", nil).NeedsQuotes(input); got != quotes {
 			t.Fatalf("NeedsQuotes(%q) = %v, want %v", input, got, quotes)

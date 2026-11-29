@@ -155,7 +155,7 @@ func TestRawSanitizedOutput(t *testing.T) {
 		"start-<07>-end",
 		"data<00>with<08>bytes",
 		"line1<c285>line2",
-	}, " ")
+	}, " ") + "\n"
 
 	logger.Message(utf8String, stringWithCtl, bytesWithCtl, multiByteControl)
 	mustNoErr(t, logger.Flush(time.Second), "Flush")
@@ -185,5 +185,5 @@ func TestPolicyRawPassthrough(t *testing.T) {
 		return len(readLog(t, tmpDir)) > 0
 	})
 
-	equal(t, readLog(t, tmpDir), "esc\x1b[31mred", "PolicyRaw must not transform input")
+	equal(t, readLog(t, tmpDir), "esc\x1b[31mred\n", "PolicyRaw must not transform input")
 }

@@ -29,7 +29,7 @@ const (
 )
 ```
 
-In `Format` and `AppendFormat`, a `No` flag hides, a `Show` flag shows, and neither leaves the configured default; `No` wins a conflict. The `WithOptions` variants ignore the configured defaults: an unset `Show` bit means hidden. An unknown format falls back to `txt`. `LevelToString` names a level: `LevelToString(4)` is `"WARN"`.
+In `Format` and `AppendFormat`, a `No` flag hides, a `Show` flag shows, and neither leaves the configured default; `No` wins a conflict. The `WithOptions` variants ignore the configured defaults: an unset `Show` bit means hidden. A raw record ends in one newline unless its values end in one already, and `FlagRaw` adds none. An unknown format falls back to `txt`. `LevelToString` names a level: `LevelToString(4)` is `"WARN"`.
 
 Values: strings and byte slices go through the sanitizer; integers of every width, `int32` and runes included, are numbers; non-finite floats are the strings `"NaN"`, `"+Inf"` and `"-Inf"`; errors, Stringers and `time.Time` are text. Other values are formatted with `%+v`, bounded to 64 levels and 10,000 visited values: a cycle or a larger graph becomes `<cyclic or oversized value>`, under `FlagRaw` too. Custom formatting and marshal methods must terminate and be safe for shared use.
 
@@ -52,21 +52,28 @@ Rules apply in the order added; the first that matches a rune decides it. A rule
   - `PolicyTxt`: hex-encodes non-printable runes as `<XX>`, and `<` itself as `<3c>`, so every `<` in the output starts a genuine marker
   - `PolicyJSON`: escapes control characters with JSON backslashes
   - `PolicyShell`: strips shell metacharacters (`` ` $ ; | & > < ( ) # ' " \ * ? [ ] { } ~ ! ``), whitespace and control characters; a lossy filter for logged values, not quoting for a shell command, which takes its arguments through exec argv
-- Filters: `FilterNonPrintable` (`strconv.IsPrint` false), `FilterControl` (`unicode.IsControl`), `FilterWhitespace` (`unicode.IsSpace`), `FilterShellSpecial` (the metacharacters above)
-- Transforms: `TransformStrip`, `TransformHexEncode` (`<XXYY>`, the rune's UTF-8 bytes), `TransformJSONEscape`
+- Filters: `FilterNonPrintable` (`strconv.IsPrint` false), `FilterControl` (`unicode.IsControl`), `FilterWhitespace` (`unicode.IsSpace`), `FilterShellSpecial` (the metacharacters above), `FilterLineSeparator` (U+2028 and U+2029, line breaks to many readers)
+- Transforms: `TransformStrip`, `TransformHexEncode` (`<XXYY>`, the rune's UTF-8 bytes), `TransformJSONEscape` (JSON's escape of a quote, a backslash, a control character or a line separator; any other rune is kept)
 - `RuleFunc(fn func(rune) bool, transform)`: a predicate rule; it must depend on its rune alone, as ASCII runes are classified once when a rule is added, and be safe for concurrent use when the sanitizer is shared
 
 A configured sanitizer is immutable: `Sanitize` and `AppendSanitize` are safe for concurrent use, and `Sanitize` returns its input without allocating when no rule matches. Malformed UTF-8 is replaced before the rules run, so stripping cannot join invalid fragments into a control rune; a sanitizer without rules preserves bytes.
 
 `NewSerializer(format, s)` writes values for a format: `WriteString` sanitizes and then quotes as the format needs, `WriteNumber`, `WriteBool`, `WriteNil`, `WriteComplex`, and `WriteJSON`, which marshals with `encoding/json` and sanitizes every string in the result, object keys included.
 
-## JSON Escaping
+## Transport Escaping
 
-The sanitizer transforms content; JSON string escaping is transport, applied afterwards whatever the policy, so the output is always valid JSON. Multi-byte UTF-8 passes unescaped, and keys and custom timestamp layouts are escaped too.
+The sanitizer transforms content; the txt and json formats then apply one transport quoting whatever the policy, so a value can never break its record. A quoted string escapes `"`, `\`, control characters and the line separators U+2028 and U+2029 as JSON escapes them, and replaces each malformed byte with U+FFFD; other multi-byte UTF-8 passes unescaped.
 
-- `format=json` with `sanitization=raw`: recommended, transport escaping only
-- with `sanitization=txt`: non-printable runes appear as `<XX>` inside the strings
-- with `sanitization=json`: escapes twice, a newline becomes a visible `\\n`
-- `FlagStructuredJSON`: the fields map is marshaled with `encoding/json`, value types and sorted keys kept; a marshal failure, non-finite floats among them, becomes a `fields._marshal_error` string
+- `json`: every string is quoted, keys and custom timestamp layouts included, so the output is always valid JSON
+- `txt`: a value or key that is empty, or holds spaces, quotes, shell or syntax characters, or non-printable runes (U+FFFD included), is quoted, so a quoted txt value is a valid JSON string. The timestamp and trace are never quoted, and have their backslashes, control characters and line separators escaped the same way. A txt record is one line
+- `raw`: no transport encoding; the policy's output is written as it is
+
+Policies over the transport, shown for json and alike for txt:
+
+- `sanitization=raw`: transport escaping only, for output machines read
+- `sanitization=txt`: non-printable runes appear as `<XX>` inside the strings, bidi controls and invisible characters among them, which the transport leaves alone; consider it for logs people read
+- `sanitization=json`: escapes twice, a newline becomes a visible `\\n`
+
+In json, `FlagStructuredJSON` marshals the fields map with `encoding/json`, keeping value types, sorted keys and Marshal's escapes; a string holding DEL or a C1 control, which Marshal leaves raw, is quoted again as above. A marshal failure, non-finite floats among them, becomes a `fields._marshal_error` string.
 
 A content policy can make distinct keys equal; choose keys that differ in more than the characters it rewrites.

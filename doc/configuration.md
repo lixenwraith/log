@@ -20,7 +20,7 @@ if err := logger.ApplyConfigString("extension=txt", "format=txt"); err != nil {
 }
 ```
 
-`ApplyConfig` copies the configuration; the caller may change it afterwards. A failed validation, directory creation or file open leaves the configuration in force unchanged. On a started logger, a change to a key marked *restart* below drains the accepted records with the old configuration and file, then starts the processor again; the other keys apply at once.
+`ApplyConfig` copies the configuration; the caller may change it afterwards. A failed validation, directory creation or file open leaves the configuration in force unchanged. On a started logger, a change to a key marked *restart* below drains the accepted records with the old configuration and file, waiting up to 5 s, then starts the processor again; the other keys apply at once.
 
 Validation: names and extensions are filename components, without path separators or NUL, and an extension has no leading dot. The queue holds 1 to 1,048,576 records. Numeric settings are checked for byte-count and duration overflow, and a positive fractional retention setting must be at least one nanosecond. Sizes are decimal: 1 KB = 1,000 bytes, 1 MB = 1,000 KB.
 
@@ -35,7 +35,7 @@ Each entry is `key` (type, default).
   - `internal_errors_to_stderr` (bool, `false`): write the logger's own diagnostics to stderr when no `SetErrorHandler` handler is set
 - Records
   - `level` (int64 or name, `0`): lowest level emitted; -8 trace, -4 debug, 0 info, 4 warn, 8 error
-  - `format` (string, `"raw"`): `txt`, `json`, or `raw`; raw writes the arguments alone, with no newline
+  - `format` (string, `"raw"`): `txt`, `json`, or `raw`; raw writes the arguments alone, and one newline unless they end in one
   - `sanitization` (string, `"raw"`): content policy `raw`, `txt`, `json`, or `shell`, see [formatting](formatting.md)
   - `show_timestamp`, `show_level` (bool, `true`): default display of the timestamp and level
   - `timestamp_format` (string, `time.RFC3339Nano`): Go time layout
@@ -46,6 +46,8 @@ Each entry is `key` (type, default).
   - `max_total_size_kb` (int64, `5000`): size limit of the log files in the directory; 0 disables
   - `min_disk_free_kb` (int64, `10000`): free space to keep on the volume; 0 disables. Inert where statfs is unavailable: Windows, wasm, plan9, OpenBSD, NetBSD, Solaris and illumos
   - `cleanup_own_files` (bool, `false`): cleanup, retention and `max_total_size_kb` consider only `{name}.{extension}` and its archives, so the directory can be shared
+  - `follow_symlinks` (bool, `true`): the first open follows a symlink at the log path; off, it refuses one on unix, as the reopens always do
+  - `file_mode` (int64, `0600`): octal permissions of the log files the logger creates (`file_mode=640`); the directories it creates add search wherever read is granted, 0600 making 0700 and 0640 making 0750. It must let the owner write; the umask still applies, and existing files and directories keep their permissions
   - `retention_period_hrs` (float64, `0`, restart): delete archives older than this; 0 disables
   - `retention_check_mins` (float64, `60`, restart): retention check interval, positive while retention is on
 - Timing

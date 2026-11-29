@@ -331,6 +331,6 @@ func TestReconfigureDrainsOldFileAndFormat(t *testing.T) {
 	data := readAllLogs(t, c.Directory)
 	contains(t, data, payload, "original payload")
 	contains(t, data, "old-format-tail", "queued record used old format")
-	equal(t, len(data), len(payload)+len("old-format-tail"), "exact drained bytes")
+	equal(t, len(data), len(payload)+len("old-format-tail")+2, "exact drained bytes, a newline each")
 	equal(t, len(diagnostics), 0, "closed current handle after draining rotation")
 }
