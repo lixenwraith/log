@@ -142,7 +142,7 @@ func (l *Logger) applyConfig(cfg *Config) error {
 		oldCfg.Directory != cfg.Directory || oldCfg.Name != cfg.Name || oldCfg.Extension != cfg.Extension)
 	var newFile *os.File
 	if cfg.EnableFile {
-		if err := os.MkdirAll(cfg.Directory, 0755); err != nil {
+		if err := os.MkdirAll(cfg.Directory, dirMode(cfg.FileMode)); err != nil {
 			return fmtErrorf("failed to create log directory '%s': %w", cfg.Directory, err)
 		}
 		if needsNewFile {
@@ -158,7 +158,8 @@ func (l *Logger) applyConfig(cfg *Config) error {
 	// same: the new file may be what recovers from that failure.
 	if needsRestart || wasStarted && needsNewFile {
 		needsRestart = true
-		if err := l.stopLocked(); err != nil {
+		wait := max(restartWaitTime, 2*time.Duration(oldCfg.FlushIntervalMs)*time.Millisecond)
+		if err := l.stopLocked(wait); err != nil {
 			if !l.state.ProcessorExited.Load() {
 				if newFile != nil {
 					_ = newFile.Close()

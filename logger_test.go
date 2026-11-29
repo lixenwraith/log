@@ -93,12 +93,18 @@ func TestApplyConfigString(t *testing.T) {
 		},
 		{
 			name:      "boolean values",
-			overrides: []string{"enable_console=true", "enable_file=true", "show_timestamp=false"},
+			overrides: []string{"enable_console=true", "enable_file=true", "show_timestamp=false", "follow_symlinks=false"},
 			verify: func(t *testing.T, cfg *Config) {
 				isTrue(t, cfg.EnableConsole, "EnableConsole")
 				isTrue(t, cfg.EnableFile, "EnableFile")
 				isFalse(t, cfg.ShowTimestamp, "ShowTimestamp")
+				isFalse(t, cfg.FollowSymlinks, "FollowSymlinks")
 			},
+		},
+		{
+			name:      "octal file mode",
+			overrides: []string{"file_mode=0o640"},
+			verify:    func(t *testing.T, cfg *Config) { equal(t, cfg.FileMode, int64(0o640), "FileMode") },
 		},
 		{
 			name:      "float and policy values",
@@ -113,6 +119,7 @@ func TestApplyConfigString(t *testing.T) {
 		{name: "unknown key", overrides: []string{"unknown_key=value"}, wantErr: "unknown configuration key"},
 		{name: "bad integer", overrides: []string{"buffer_size=not_a_number"}, wantErr: "invalid integer value"},
 		{name: "bad boolean", overrides: []string{"enable_file=yes-please"}, wantErr: "invalid boolean value"},
+		{name: "decimal file mode", overrides: []string{"file_mode=384"}, wantErr: "invalid octal value"},
 		{name: "bad level name", overrides: []string{"level=verbose"}, wantErr: "invalid level string"},
 		// Field parse succeeds; rejection happens in Validate
 		{name: "unvalidated policy", overrides: []string{"sanitization=bogus"}, wantErr: "invalid sanitization policy"},
