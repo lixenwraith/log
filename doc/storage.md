@@ -13,7 +13,7 @@ logger.ApplyConfigString("max_size_kb=100000") // rotate at 100 MB
 
 For example `myapp.log` becomes `myapp_240115_143022.log`, then `myapp_240115_143022_1.log` on a collision. Periodic sync, `Flush`, `Stop` and `Shutdown` are the sync points; closing a file alone does not guarantee crash durability. Periodic sync runs only when the file was written since its last successful sync, so an idle logger makes no fsync calls.
 
-Every open of the log path keeps only a regular file and, on unix, never blocks on a FIFO. The first open, in `ApplyConfig`, follows a symlinked path; the reopens after a rotation or an external change do not.
+Every open of the log path keeps only a regular file and, on unix, never blocks on a FIFO. The first open, in `ApplyConfig`, follows a symlinked path unless `follow_symlinks` is off; the reopens after a rotation or an external change never do. A rotation therefore renames the symlink itself, which becomes the archive, and the new active file is a regular file in the directory.
 
 ## External Edits
 

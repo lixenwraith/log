@@ -191,6 +191,12 @@ func (b *Builder) CleanupOwnFiles(enable bool) *Builder {
 	return b
 }
 
+// FollowSymlinks sets whether the first open follows a symlink at the log path
+func (b *Builder) FollowSymlinks(follow bool) *Builder {
+	b.cfg.FollowSymlinks = follow
+	return b
+}
+
 // FlushIntervalMs sets the flush interval in milliseconds
 func (b *Builder) FlushIntervalMs(interval int64) *Builder {
 	b.cfg.FlushIntervalMs = interval

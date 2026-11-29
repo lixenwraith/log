@@ -38,6 +38,8 @@ type Config struct {
 
 	// Cleanup, retention and size limits see only {name}.{ext} and its archives
 	CleanupOwnFiles bool `toml:"cleanup_own_files"`
+	// The first open follows a symlink at the log path; reopens never do
+	FollowSymlinks bool `toml:"follow_symlinks"`
 
 	// Timers
 	FlushIntervalMs    int64   `toml:"flush_interval_ms"`    // Interval for flushing file buffer
@@ -87,6 +89,7 @@ var defaultConfig = Config{
 	MinDiskFreeKB:  10000,
 
 	CleanupOwnFiles: false,
+	FollowSymlinks:  true,
 
 	// Timers
 	FlushIntervalMs:    100,
@@ -309,6 +312,12 @@ func applyConfigField(cfg *Config, key, value string) error {
 			return fmtErrorf("invalid boolean value for cleanup_own_files '%s': %w", value, err)
 		}
 		cfg.CleanupOwnFiles = boolVal
+	case "follow_symlinks":
+		boolVal, err := strconv.ParseBool(value)
+		if err != nil {
+			return fmtErrorf("invalid boolean value for follow_symlinks '%s': %w", value, err)
+		}
+		cfg.FollowSymlinks = boolVal
 
 	// Timers
 	case "flush_interval_ms":

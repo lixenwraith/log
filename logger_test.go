@@ -93,11 +93,12 @@ func TestApplyConfigString(t *testing.T) {
 		},
 		{
 			name:      "boolean values",
-			overrides: []string{"enable_console=true", "enable_file=true", "show_timestamp=false"},
+			overrides: []string{"enable_console=true", "enable_file=true", "show_timestamp=false", "follow_symlinks=false"},
 			verify: func(t *testing.T, cfg *Config) {
 				isTrue(t, cfg.EnableConsole, "EnableConsole")
 				isTrue(t, cfg.EnableFile, "EnableFile")
 				isFalse(t, cfg.ShowTimestamp, "ShowTimestamp")
+				isFalse(t, cfg.FollowSymlinks, "FollowSymlinks")
 			},
 		},
 		{

@@ -300,9 +300,14 @@ func (l *Logger) generateArchiveLogFileName(timestamp time.Time) string {
 	return name
 }
 
-// openLogFile opens the configured log path, following a symlink there
+// openLogFile opens the configured log path, following a symlink there unless
+// FollowSymlinks is off; then it refuses one, as a reopen does
 func openLogFile(c *Config) (*os.File, error) {
-	file, _, err := openLogPath(filepath.Join(c.Directory, logFileName(c)), openFlags)
+	flags := reopenFlags
+	if c.FollowSymlinks {
+		flags = openFlags
+	}
+	file, _, err := openLogPath(filepath.Join(c.Directory, logFileName(c)), flags)
 	return file, err
 }
 

@@ -50,6 +50,33 @@ func TestReopenRefusesNonRegularPath(t *testing.T) {
 	}
 }
 
+// The first open follows a symlink at the log path by default, and refuses
+// one with follow_symlinks off
+func TestFirstOpenFollowsSymlinkUnlessOff(t *testing.T) {
+	for name, follow := range map[string]bool{"follow": true, "refuse": false} {
+		t.Run(name, func(t *testing.T) {
+			c := DefaultConfig()
+			c.EnableConsole = false
+			c.EnableFile = true
+			c.Directory = t.TempDir()
+			c.FollowSymlinks = c.FollowSymlinks && follow
+			target := filepath.Join(t.TempDir(), "target.log")
+			mustNoErr(t, os.Symlink(target, filepath.Join(c.Directory, "log.log")), "symlink")
+			l := NewLogger()
+			err := l.ApplyConfig(c)
+			defer l.Shutdown()
+			_, statErr := os.Stat(target)
+			if follow {
+				mustNoErr(t, err, "ApplyConfig")
+				mustNoErr(t, statErr, "target created through the symlink")
+			} else {
+				errContains(t, err, "log file", "ApplyConfig")
+				isTrue(t, os.IsNotExist(statErr), "target untouched")
+			}
+		})
+	}
+}
+
 // The first open neither blocks on a FIFO planted at the log path nor takes
 // one that opens
 func TestApplyConfigRefusesFIFO(t *testing.T) {
