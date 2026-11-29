@@ -213,8 +213,13 @@ func (f *Formatter) AppendFormatWithOptionsCtx(dst []byte, format string, ctx Co
 
 	switch format {
 	case "raw":
+		start := len(dst)
 		for i, arg := range args {
 			dst = f.appendValue(dst, arg, serializer, i > 0)
+		}
+		// One newline ends the record, unless its values end in one already
+		if len(dst) == start || dst[len(dst)-1] != '\n' {
+			dst = append(dst, '\n')
 		}
 		return dst
 	case "json":

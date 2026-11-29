@@ -29,7 +29,7 @@ const (
 )
 ```
 
-In `Format` and `AppendFormat`, a `No` flag hides, a `Show` flag shows, and neither leaves the configured default; `No` wins a conflict. The `WithOptions` variants ignore the configured defaults: an unset `Show` bit means hidden. An unknown format falls back to `txt`. `LevelToString` names a level: `LevelToString(4)` is `"WARN"`.
+In `Format` and `AppendFormat`, a `No` flag hides, a `Show` flag shows, and neither leaves the configured default; `No` wins a conflict. The `WithOptions` variants ignore the configured defaults: an unset `Show` bit means hidden. A raw record ends in one newline unless its values end in one already, and `FlagRaw` adds none. An unknown format falls back to `txt`. `LevelToString` names a level: `LevelToString(4)` is `"WARN"`.
 
 Values: strings and byte slices go through the sanitizer; integers of every width, `int32` and runes included, are numbers; non-finite floats are the strings `"NaN"`, `"+Inf"` and `"-Inf"`; errors, Stringers and `time.Time` are text. Other values are formatted with `%+v`, bounded to 64 levels and 10,000 visited values: a cycle or a larger graph becomes `<cyclic or oversized value>`, under `FlagRaw` too. Custom formatting and marshal methods must terminate and be safe for shared use.
 

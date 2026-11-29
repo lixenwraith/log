@@ -35,7 +35,7 @@ Each entry is `key` (type, default).
   - `internal_errors_to_stderr` (bool, `false`): write the logger's own diagnostics to stderr when no `SetErrorHandler` handler is set
 - Records
   - `level` (int64 or name, `0`): lowest level emitted; -8 trace, -4 debug, 0 info, 4 warn, 8 error
-  - `format` (string, `"raw"`): `txt`, `json`, or `raw`; raw writes the arguments alone, with no newline
+  - `format` (string, `"raw"`): `txt`, `json`, or `raw`; raw writes the arguments alone, and one newline unless they end in one
   - `sanitization` (string, `"raw"`): content policy `raw`, `txt`, `json`, or `shell`, see [formatting](formatting.md)
   - `show_timestamp`, `show_level` (bool, `true`): default display of the timestamp and level
   - `timestamp_format` (string, `time.RFC3339Nano`): Go time layout

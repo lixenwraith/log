@@ -99,13 +99,19 @@ func TestFormatFluentConfiguration(t *testing.T) {
 		`"time":"2024-01-01T12:00:00Z"`, "empty format ignored")
 }
 
+// A raw record is its values space-joined and ends in one newline, added
+// only when the values do not end in one already
 func TestFormatRaw(t *testing.T) {
 	f := New(sanitizer.New().Policy(sanitizer.PolicyRaw)).Type("raw")
-
-	str := string(f.FormatWithOptions("raw", 0, testStamp, 0, "", []any{"raw", "data", 42}))
-	eq(t, str, "raw data 42", "space-joined values")
-	if strings.HasSuffix(str, "\n") {
-		t.Error("raw records must not be newline terminated")
+	for _, tc := range []struct {
+		args []any
+		want string
+	}{
+		{[]any{"raw", "data", 42}, "raw data 42\n"},
+		{[]any{"framed\n"}, "framed\n"},
+		{nil, "\n"},
+	} {
+		eq(t, string(f.FormatWithOptions("raw", 0, testStamp, 0, "", tc.args)), tc.want, "raw record")
 	}
 }
 
