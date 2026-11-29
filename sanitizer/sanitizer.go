@@ -18,10 +18,11 @@ import (
 
 // Filter flags for character matching
 const (
-	FilterNonPrintable uint64 = 1 << iota // Matches runes not classified as printable by strconv.IsPrint
-	FilterControl                         // Matches control characters (unicode.IsControl)
-	FilterWhitespace                      // Matches whitespace characters (unicode.IsSpace)
-	FilterShellSpecial                    // Matches shell metacharacters including quotes, backslash, globs, and: '`', '$', ';', '|', '&', '>', '<', '(', ')', '#'
+	FilterNonPrintable  uint64 = 1 << iota // Matches runes not classified as printable by strconv.IsPrint
+	FilterControl                          // Matches control characters (unicode.IsControl)
+	FilterWhitespace                       // Matches whitespace characters (unicode.IsSpace)
+	FilterShellSpecial                     // Matches shell metacharacters including quotes, backslash, globs, and: '`', '$', ';', '|', '&', '>', '<', '(', ')', '#'
+	FilterLineSeparator                    // Matches U+2028 and U+2029, which many readers take as line breaks
 )
 
 // Transform flags for character transformation
@@ -210,7 +211,8 @@ func (s *Sanitizer) appendSanitized(dst []byte, data string) []byte {
 func matchesFilter(r rune, filterMask uint64) bool {
 	if filterMask&FilterNonPrintable != 0 && !strconv.IsPrint(r) ||
 		filterMask&FilterControl != 0 && unicode.IsControl(r) ||
-		filterMask&FilterWhitespace != 0 && unicode.IsSpace(r) {
+		filterMask&FilterWhitespace != 0 && unicode.IsSpace(r) ||
+		filterMask&FilterLineSeparator != 0 && (r == '\u2028' || r == '\u2029') {
 		return true
 	}
 	if filterMask&FilterShellSpecial != 0 {
@@ -253,9 +255,9 @@ func applyTransform(buf *[]byte, r rune, transformMask uint64) {
 		case '\\':
 			*buf = append(*buf, '\\', '\\')
 		default:
-			if r < 0x20 || r >= 0x7f && r <= 0x9f {
+			if r < 0x20 || r >= 0x7f && r <= 0x9f || r == '\u2028' || r == '\u2029' {
 				const digits = "0123456789abcdef"
-				*buf = append(*buf, '\\', 'u', '0', '0', digits[r>>4], digits[r&0xf])
+				*buf = append(*buf, '\\', 'u', digits[r>>12], digits[r>>8&0xf], digits[r>>4&0xf], digits[r&0xf])
 			} else {
 				*buf = utf8.AppendRune(*buf, r)
 			}
@@ -309,12 +311,12 @@ func (se *Serializer) WriteString(buf *[]byte, s string) {
 	}
 }
 
-// appendQuoted escapes the quote, the backslash and control characters as JSON
-// does, so a quoted txt value is a valid JSON string
+// appendQuoted escapes the quote, the backslash, control characters and the
+// line separators as JSON does, so a quoted txt value is a valid JSON string
 func appendQuoted(dst []byte, s string) []byte {
 	start := 0
 	for i, r := range s {
-		if r == '"' || r == '\\' || unicode.IsControl(r) {
+		if r == '"' || r == '\\' || matchesFilter(r, FilterControl|FilterLineSeparator) {
 			dst = append(dst, s[start:i]...)
 			applyTransform(&dst, r, TransformJSONEscape)
 			start = i + utf8.RuneLen(r)
@@ -323,9 +325,10 @@ func appendQuoted(dst []byte, s string) []byte {
 	return append(dst, s[start:]...)
 }
 
-// WriteNumber writes a number; invalid JSON numbers are represented as strings.
+// WriteNumber writes a valid JSON number as it is, anything else as the
+// format's string, so a txt number cannot break its record either
 func (se *Serializer) WriteNumber(buf *[]byte, n string) {
-	if se.format == "json" && (strings.TrimSpace(n) != n || len(n) == 0 || n[0] != '-' && (n[0] < '0' || n[0] > '9') || !json.Valid([]byte(n))) {
+	if strings.TrimSpace(n) != n || len(n) == 0 || n[0] != '-' && (n[0] < '0' || n[0] > '9') || !json.Valid([]byte(n)) {
 		se.WriteString(buf, n)
 		return
 	}

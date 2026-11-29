@@ -52,7 +52,7 @@ Rules apply in the order added; the first that matches a rune decides it. A rule
   - `PolicyTxt`: hex-encodes non-printable runes as `<XX>`, and `<` itself as `<3c>`, so every `<` in the output starts a genuine marker
   - `PolicyJSON`: escapes control characters with JSON backslashes
   - `PolicyShell`: strips shell metacharacters (`` ` $ ; | & > < ( ) # ' " \ * ? [ ] { } ~ ! ``), whitespace and control characters; a lossy filter for logged values, not quoting for a shell command, which takes its arguments through exec argv
-- Filters: `FilterNonPrintable` (`strconv.IsPrint` false), `FilterControl` (`unicode.IsControl`), `FilterWhitespace` (`unicode.IsSpace`), `FilterShellSpecial` (the metacharacters above)
+- Filters: `FilterNonPrintable` (`strconv.IsPrint` false), `FilterControl` (`unicode.IsControl`), `FilterWhitespace` (`unicode.IsSpace`), `FilterShellSpecial` (the metacharacters above), `FilterLineSeparator` (U+2028 and U+2029, line breaks to many readers)
 - Transforms: `TransformStrip`, `TransformHexEncode` (`<XXYY>`, the rune's UTF-8 bytes), `TransformJSONEscape`
 - `RuleFunc(fn func(rune) bool, transform)`: a predicate rule; it must depend on its rune alone, as ASCII runes are classified once when a rule is added, and be safe for concurrent use when the sanitizer is shared
 
@@ -65,13 +65,13 @@ A configured sanitizer is immutable: `Sanitize` and `AppendSanitize` are safe fo
 The sanitizer transforms content; the txt and json formats then apply their transport encoding whatever the policy, so a value can never break its record. Malformed UTF-8 is replaced, and multi-byte UTF-8 passes unescaped.
 
 - `json`: every string is a JSON string, keys and custom timestamp layouts included, so the output is always valid JSON
-- `txt`: a value or key with spaces, quotes, shell or syntax characters, or control characters is quoted, and inside the quotes `"`, `\` and control characters are escaped as JSON escapes them: a quoted txt value is a valid JSON string. The timestamp and trace are never quoted, and have their control characters escaped the same way. A txt record is one line
+- `txt`: a value or key with spaces, quotes, shell or syntax characters, or control characters is quoted, and inside the quotes `"`, `\`, control characters and the line separators U+2028 and U+2029 are escaped as JSON escapes them: a quoted txt value is a valid JSON string. The timestamp and trace are never quoted, and have their control characters and line separators escaped the same way. A txt record is one line
 - `raw`: no transport encoding; the policy's output is written as it is
 
 Policies over the transport, shown for json and alike for txt:
 
-- `sanitization=raw`: recommended, transport escaping only
-- `sanitization=txt`: non-printable runes appear as `<XX>` inside the strings
+- `sanitization=raw`: transport escaping only, for output machines read
+- `sanitization=txt`: non-printable runes appear as `<XX>` inside the strings; for logs people read, as the transport leaves bidi controls and invisible characters alone
 - `sanitization=json`: escapes twice, a newline becomes a visible `\\n`
 
 In json, `FlagStructuredJSON` marshals the fields map with `encoding/json`, keeping value types and sorted keys; a marshal failure, non-finite floats among them, becomes a `fields._marshal_error` string.

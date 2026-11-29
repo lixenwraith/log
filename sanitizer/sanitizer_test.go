@@ -225,8 +225,8 @@ func TestSerializerWriteString(t *testing.T) {
 	t.Run("txt escapes as json in quotes, whatever the policy", func(t *testing.T) {
 		se := NewSerializer("txt", New())
 		var buf []byte
-		se.WriteString(&buf, "a\nb\t\\c\u0085\x7f\xff")
-		eq(t, string(buf), `"a\nb\t\\c\u0085\u007f`+"\ufffd"+`"`, "escaped")
+		se.WriteString(&buf, "a\nb\t\\c\u0085\x7f\u2028\u2029\xff")
+		eq(t, string(buf), `"a\nb\t\\c\u0085\u007f\u2028\u2029`+"\ufffd"+`"`, "escaped")
 	})
 
 	t.Run("json escapes transport characters", func(t *testing.T) {

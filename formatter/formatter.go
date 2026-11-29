@@ -559,8 +559,8 @@ func (f *Formatter) appendTxt(dst []byte, ctx Context, flags int64, timestamp ti
 }
 
 // controlEscape is txt's transport for the timestamp and trace, never quoted:
-// their control characters are escaped as in a quoted value
-var controlEscape = sanitizer.New().Rule(sanitizer.FilterControl, sanitizer.TransformJSONEscape)
+// their control characters and line separators are escaped as in a quoted value
+var controlEscape = sanitizer.New().Rule(sanitizer.FilterControl|sanitizer.FilterLineSeparator, sanitizer.TransformJSONEscape)
 
 // maxKeptBuffer bounds the buffer a buffered call leaves for the next: a rare
 // large record's is not held for the formatter's life

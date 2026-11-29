@@ -79,15 +79,19 @@ func TestSanitizerMalformedUTF8AndTransforms(t *testing.T) {
 	eq(t, string(out), `"a b"`, "nil sanitizer and unknown format")
 }
 
+// In every format an invalid number is written as a string, a valid one as is
 func TestSerializerInvalidNumbers(t *testing.T) {
-	for _, input := range []string{"", "NaN", "+Inf", "-Inf", "01", "1,2", "null", "1\n", "1 "} {
-		var out []byte
-		NewSerializer("json", nil).WriteNumber(&out, input)
-		var got string
-		if err := json.Unmarshal(out, &got); err != nil {
-			t.Fatalf("%q must be represented as string: %q (%v)", input, out, err)
+	for _, format := range []string{"json", "txt", "raw"} {
+		se := NewSerializer(format, nil)
+		for _, input := range []string{"", "NaN", "+Inf", "-Inf", "01", "1,2", "null", "1\n", "1 "} {
+			var number, str []byte
+			se.WriteNumber(&number, input)
+			se.WriteString(&str, input)
+			eq(t, string(number), string(str), format+" invalid number "+input)
 		}
-		eq(t, got, input, "invalid number round trip")
+		var out []byte
+		se.WriteNumber(&out, "-1.5e3")
+		eq(t, string(out), "-1.5e3", format+" valid number")
 	}
 }
 
