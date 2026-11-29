@@ -54,10 +54,12 @@ func WithFiberPanicHandler(handler func(string)) FiberOption {
 
 // --- Logger interface implementation (7 methods) ---
 
-// Trace logs at trace/debug level
+// Trace logs at trace level, which has no Logger method of its own
 func (a *FiberAdapter) Trace(v ...any) {
-	msg := fmt.Sprint(v...)
-	a.logger.Debug("msg", msg, "source", "fiber", "level", "trace")
+	if a.logger.Enabled(log.LevelTrace) {
+		a.logger.LogContext(log.Context{}, a.logger.Flags(), log.LevelTrace, a.logger.GetConfig().TraceDepth,
+			"msg", fmt.Sprint(v...), "source", "fiber")
+	}
 }
 
 // Debug logs at debug level
@@ -136,10 +138,12 @@ func (a *FiberAdapter) Write(p []byte) (n int, err error) {
 
 // --- FormatLogger interface implementation (7 methods) ---
 
-// Tracef logs at trace/debug level with printf-style formatting
+// Tracef logs at trace level with printf-style formatting
 func (a *FiberAdapter) Tracef(format string, v ...any) {
-	msg := fmt.Sprintf(format, v...)
-	a.logger.Debug("msg", msg, "source", "fiber", "level", "trace")
+	if a.logger.Enabled(log.LevelTrace) {
+		a.logger.LogContext(log.Context{}, a.logger.Flags(), log.LevelTrace, a.logger.GetConfig().TraceDepth,
+			"msg", fmt.Sprintf(format, v...), "source", "fiber")
+	}
 }
 
 // Debugf logs at debug level with printf-style formatting
@@ -206,12 +210,15 @@ func (a *FiberAdapter) Panicf(format string, v ...any) {
 
 // --- WithLogger interface implementation (7 methods) ---
 
-// Tracew logs at trace/debug level with structured key-value pairs
+// Tracew logs at trace level with structured key-value pairs
 func (a *FiberAdapter) Tracew(msg string, keysAndValues ...any) {
-	fields := make([]any, 0, len(keysAndValues)+6)
-	fields = append(fields, "msg", msg, "source", "fiber", "level", "trace")
+	if !a.logger.Enabled(log.LevelTrace) {
+		return
+	}
+	fields := make([]any, 0, len(keysAndValues)+4)
+	fields = append(fields, "msg", msg, "source", "fiber")
 	fields = append(fields, keysAndValues...)
-	a.logger.Debug(fields...)
+	a.logger.LogContext(log.Context{}, a.logger.Flags(), log.LevelTrace, a.logger.GetConfig().TraceDepth, fields...)
 }
 
 // Debugw logs at debug level with structured key-value pairs

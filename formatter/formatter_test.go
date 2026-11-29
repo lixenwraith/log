@@ -254,7 +254,7 @@ func TestAppendValueTypes(t *testing.T) {
 	}{
 		{"string", "text", "text"},
 		{"bytes", []byte("bytes"), "bytes"},
-		{"rune", 'A', "A"},
+		{"int32", int32(-5), "-5"}, // a rune too
 		{"int", 42, "42"},
 		{"int64", int64(64), "64"},
 		{"uint", uint(7), "7"},

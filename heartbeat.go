@@ -2,15 +2,14 @@ package log
 
 import (
 	"fmt"
+	"math"
 	"runtime"
 	"time"
 )
 
 // handleHeartbeat processes a heartbeat timer tick
 func (l *Logger) handleHeartbeat() {
-	c := l.getConfig()
-	heartbeatLevel := c.HeartbeatLevel
-
+	heartbeatLevel := l.getConfig().HeartbeatLevel
 	if heartbeatLevel >= 1 {
 		l.logProcHeartbeat()
 	}
@@ -29,19 +28,13 @@ func (l *Logger) logProcHeartbeat() {
 	processed := l.state.TotalLogsProcessed.Load()
 	sequence := l.state.HeartbeatSequence.Add(1)
 
-	startTimeVal := l.state.LoggerStartTime.Load()
-	var uptimeHours float64 = 0
-	if startTime, ok := startTimeVal.(time.Time); ok && !startTime.IsZero() {
-		uptime := time.Since(startTime)
-		uptimeHours = uptime.Hours()
+	var uptimeHours float64
+	if startTime, ok := l.state.LoggerStartTime.Load().(time.Time); ok && !startTime.IsZero() {
+		uptimeHours = time.Since(startTime).Hours()
 	}
-
-	// Get total drops (persistent through logger instance lifecycle)
 	totalDropped := l.state.TotalDroppedLogs.Load()
-
-	// Atomically get and reset interval drops
-	// If PROC heartbeat fails, interval drops are lost and total count tracks such fails
-	// Design choice is not to parse the heartbeat log record and restore the count
+	// Reset at the attempt: a dropped PROC heartbeat loses the interval count,
+	// which the total still holds
 	droppedInInterval := l.state.DroppedLogs.Swap(0)
 
 	procArgs := []any{
@@ -52,7 +45,6 @@ func (l *Logger) logProcHeartbeat() {
 		"total_dropped_logs", totalDropped,
 	}
 
-	// Add interval (since last proc heartbeat) drops if > 0
 	if droppedInInterval > 0 {
 		procArgs = append(procArgs, "dropped_since_last", droppedInInterval)
 	}
@@ -67,13 +59,12 @@ func (l *Logger) logDiskHeartbeat() {
 	deletions := l.state.TotalDeletions.Load()
 
 	c := l.getConfig()
-	currentSizeMB := float64(l.state.CurrentSize.Load()) / (1024 * 1024) // Current file size
-	totalSizeMB := float64(-1.0)                                         // Default error value
-	fileCount := -1                                                      // Default error value
+	currentSizeMB := float64(l.state.CurrentSize.Load()) / bytesPerMB
+	totalSizeMB, fileCount := -1.0, -1 // -1 when the directory cannot be read
 
 	dirSize, err := l.getLogDirSize(c)
 	if err == nil {
-		totalSizeMB = float64(dirSize) / (1024 * 1024)
+		totalSizeMB = float64(dirSize) / bytesPerMB
 	} else {
 		l.internalLog("warning - heartbeat failed to get dir size: %v\n", err)
 	}
@@ -97,11 +88,9 @@ func (l *Logger) logDiskHeartbeat() {
 		"disk_status_ok", l.state.DiskStatusOK.Load(),
 	}
 
-	// Add disk free space if we can get it
-	freeSpace, err := l.getDiskFreeSpace(c.Directory)
-	if err == nil {
-		freeSpaceMB := float64(freeSpace) / (1024 * 1024)
-		diskArgs = append(diskArgs, "disk_free_mb", fmt.Sprintf("%.2f", freeSpaceMB))
+	// Omitted where it cannot be read
+	if freeSpace, err := l.getDiskFreeSpace(c.Directory); err == nil && freeSpace != math.MaxInt64 {
+		diskArgs = append(diskArgs, "disk_free_mb", fmt.Sprintf("%.2f", float64(freeSpace)/bytesPerMB))
 	}
 
 	l.writeHeartbeatRecord(LevelDisk, diskArgs)
@@ -117,13 +106,12 @@ func (l *Logger) logSysHeartbeat() {
 	sysArgs := []any{
 		"type", "sys",
 		"sequence", sequence,
-		"alloc_mb", fmt.Sprintf("%.2f", float64(memStats.Alloc)/(1000*1000)),
-		"sys_mb", fmt.Sprintf("%.2f", float64(memStats.Sys)/(1000*1000)),
+		"alloc_mb", fmt.Sprintf("%.2f", float64(memStats.Alloc)/bytesPerMB),
+		"sys_mb", fmt.Sprintf("%.2f", float64(memStats.Sys)/bytesPerMB),
 		"num_gc", memStats.NumGC,
 		"num_goroutine", runtime.NumGoroutine(),
 	}
 
-	// Write the heartbeat record
 	l.writeHeartbeatRecord(LevelSys, sysArgs)
 }
 

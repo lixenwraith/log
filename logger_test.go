@@ -3,6 +3,7 @@ package log
 import (
 	"bytes"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -38,7 +39,8 @@ func TestApplyConfig(t *testing.T) {
 	}
 }
 
-// TestApplyConfigRejection verifies invalid configs are rejected without mutating state.
+// TestApplyConfigRejection verifies invalid configs are rejected without
+// mutating state, with errors that name the package once
 func TestApplyConfigRejection(t *testing.T) {
 	logger, _ := newTestLogger(t)
 	before := *logger.GetConfig()
@@ -47,9 +49,20 @@ func TestApplyConfigRejection(t *testing.T) {
 
 	bad := logger.GetConfig()
 	bad.Format = "yaml"
-	errContains(t, logger.ApplyConfig(bad), "invalid format", "invalid format")
+	err := logger.ApplyConfig(bad)
+	errContains(t, err, "invalid format", "invalid format")
+	notContains(t, err.Error(), ": log: ", "prefix repeated")
+	notContains(t, logger.ApplyConfigString("level=verbose").Error(), ": log: ", "prefix repeated")
 
 	mustEqual(t, *logger.GetConfig(), before, "config after rejected applies")
+}
+
+// A level above every record emits nothing and keeps the configuration valid
+func TestSetLevelKeepsConfigValid(t *testing.T) {
+	logger, _ := newTestLogger(t)
+	logger.SetLevel(math.MaxInt64)
+	isFalse(t, logger.Enabled(LevelError), "error record at the top level")
+	mustNoErr(t, logger.ApplyConfigString("format=json"), "later override")
 }
 
 // TestApplyConfigString covers key-value overrides, error paths, and rollback.
@@ -100,7 +113,7 @@ func TestApplyConfigString(t *testing.T) {
 		{name: "unknown key", overrides: []string{"unknown_key=value"}, wantErr: "unknown configuration key"},
 		{name: "bad integer", overrides: []string{"buffer_size=not_a_number"}, wantErr: "invalid integer value"},
 		{name: "bad boolean", overrides: []string{"enable_file=yes-please"}, wantErr: "invalid boolean value"},
-		{name: "bad level name", overrides: []string{"level=verbose"}, wantErr: "invalid level value"},
+		{name: "bad level name", overrides: []string{"level=verbose"}, wantErr: "invalid level string"},
 		// Field parse succeeds; rejection happens in Validate
 		{name: "unvalidated policy", overrides: []string{"sanitization=bogus"}, wantErr: "invalid sanitization policy"},
 		{
@@ -148,28 +161,30 @@ func TestLoggerLoggingLevels(t *testing.T) {
 	notContains(t, content, "debug message", "debug below configured level")
 }
 
-// TestLoggerTraceDepth verifies trace emission is gated by depth without panicking.
-func TestLoggerTraceDepth(t *testing.T) {
+// A trace starts at the caller of the logging method, whichever method it is;
+// a zero depth adds none
+func TestTraceStartsAtCaller(t *testing.T) {
 	logger, tmpDir := newTestLogger(t)
 
 	cfg := logger.GetConfig()
 	cfg.Level = LevelDebug
 	cfg.Format = "txt"
 	cfg.ShowTimestamp = false
+	cfg.ShowLevel = false
 	mustNoErr(t, logger.ApplyConfig(cfg), "ApplyConfig")
 
-	logger.Info("no trace here")   // TraceDepth 0 -> no trace field
-	logger.DebugTrace(2, "traced") // explicit depth -> trace present
+	logger.Info("untraced")
+	logger.DebugTrace(1, "debug-trace")
+	logger.LogTrace(1, "log-trace") // stamped with the time as well
+	logger.LogContext(Context{}, 0, LevelInfo, 1, "log-context")
 	mustNoErr(t, logger.Flush(time.Second), "Flush")
 
-	mustEventually(t, time.Second, "traced record written", func() bool {
-		return strings.Contains(readLog(t, tmpDir), "traced")
-	})
-
-	for _, line := range strings.Split(readLog(t, tmpDir), "\n") {
-		if strings.Contains(line, "no trace here") && strings.Contains(line, "->") {
-			t.Errorf("unexpected trace on zero-depth record: %s", line)
-		}
+	lines := strings.Split(strings.TrimSuffix(readLog(t, tmpDir), "\n"), "\n")
+	mustEqual(t, len(lines), 4, "records")
+	equal(t, lines[0], "untraced", "zero depth")
+	for i, msg := range []string{"debug-trace", "log-trace", "log-context"} {
+		isTrue(t, strings.HasSuffix(lines[i+1], " TestTraceStartsAtCaller "+msg) ||
+			lines[i+1] == "TestTraceStartsAtCaller "+msg, lines[i+1])
 	}
 }
 

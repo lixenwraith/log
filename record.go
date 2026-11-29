@@ -42,12 +42,13 @@ func (l *Logger) handleFailedSend() {
 	l.state.TotalDroppedLogs.Add(1) // Total counter
 }
 
-// emit builds and queues a record; the caller has already passed the level gate
+// emit builds and queues a record; the caller has already passed the level
+// gate. Every exported logging method calls it itself, so a trace starts at
+// that method's caller.
 func (l *Logger) emit(ctx Context, flags, level, depth int64, args []any) {
-	// Depth filter hard-coded based on call stack of current package design
 	var trace string
 	if depth > 0 {
-		const skipTrace = 3 // Logger.Info -> emit -> getTrace
+		const skipTrace = 3 // getTrace, emit and the exported entry point
 		trace = getTrace(depth, skipTrace)
 	}
 
@@ -63,9 +64,15 @@ func (l *Logger) emit(ctx Context, flags, level, depth int64, args []any) {
 
 // internalLog reports logger diagnostics to the registered handler, or to
 // stderr when configured. Hosts owning a terminal must register a handler.
+// The message carries the "log: " prefix once, not again for each error in it.
 func (l *Logger) internalLog(format string, args ...any) {
 	if !strings.HasPrefix(format, "log: ") {
 		format = "log: " + format
+	}
+	for i, arg := range args {
+		if err, ok := arg.(error); ok {
+			args[i] = strings.TrimPrefix(err.Error(), "log: ")
+		}
 	}
 
 	if h := l.errHandler.Load(); h != nil {

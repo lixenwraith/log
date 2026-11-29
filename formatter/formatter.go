@@ -1,17 +1,8 @@
-// Package formatter provides buffered and append-style formatting of log
-// entries in txt, json, and raw formats.
-//
-// Ownership and concurrency contract:
-//   - Configure via the fluent API (Type, TimestampFormat, ShowLevel,
-//     ShowTimestamp) before sharing an instance; configuration is not
-//     synchronized.
-//   - Buffered methods (Format, FormatWithOptions, FormatValue, FormatArgs)
-//     reuse an internal buffer. The returned slice is valid only until the
-//     next buffered call; copy before retention or async hand-off. Single
-//     goroutine only.
-//   - Append methods (AppendFormat, AppendFormatWithOptions, AppendValue,
-//     AppendArgs) write to a caller-provided buffer and are safe for
-//     concurrent use after configuration.
+// Package formatter formats log entries as txt, json or raw. Configure an
+// instance before sharing it. Format* methods reuse one internal buffer: the
+// slice they return is valid until the next such call, and they are for one
+// goroutine. Append* methods write to the caller's buffer and are safe for
+// concurrent use.
 package formatter
 
 import (
@@ -20,7 +11,6 @@ import (
 	"math"
 	"strconv"
 	"time"
-	"unicode/utf8"
 
 	"github.com/lixenwraith/log/sanitizer"
 )
@@ -291,15 +281,13 @@ func (f *Formatter) appendValue(dst []byte, v any, serializer *sanitizer.Seriali
 		serializer.WriteString(&dst, val)
 	case []byte:
 		serializer.WriteString(&dst, string(val))
-	case rune:
-		var runeStr [utf8.UTFMax]byte
-		n := utf8.EncodeRune(runeStr[:], val)
-		serializer.WriteString(&dst, string(runeStr[:n]))
 	case int:
 		dst = strconv.AppendInt(dst, int64(val), 10)
 	case int8:
 		dst = strconv.AppendInt(dst, int64(val), 10)
 	case int16:
+		dst = strconv.AppendInt(dst, int64(val), 10)
+	case int32: // rune too: a number, as fmt prints it
 		dst = strconv.AppendInt(dst, int64(val), 10)
 	case int64:
 		dst = strconv.AppendInt(dst, val, 10)

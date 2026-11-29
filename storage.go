@@ -26,74 +26,44 @@ func (l *Logger) performSync() error {
 	return fmtErrorf("file output enabled without an open log file")
 }
 
-// performDiskCheck checks disk space, triggers cleanup if needed, and updates status
-// Returns true if disk is OK, false otherwise
-func (l *Logger) performDiskCheck(forceCleanup bool) bool {
+// performDiskCheck cleans old logs until the size and free-space limits are
+// met, and reports whether they are: while not, records skip the file
+func (l *Logger) performDiskCheck() bool {
 	c := l.getConfig()
-	// Skip all disk checks if file output is disabled
-	enableFile := c.EnableFile
-	if !enableFile {
-		// Always return OK status when file output is disabled
-		if !l.state.DiskStatusOK.Load() {
-			l.state.DiskStatusOK.Store(true)
-			l.state.DiskFullLogged.Store(false)
-		}
-		return true
-	}
-
 	dir := c.Directory
-	maxTotalKB := c.MaxTotalSizeKB
-	minDiskFreeKB := c.MinDiskFreeKB
-	maxTotal := maxTotalKB * sizeMultiplier
-	minFreeRequired := minDiskFreeKB * sizeMultiplier
-
-	// If no limits are set, the disk is considered OK
-	if maxTotal <= 0 && minFreeRequired <= 0 {
-		if !l.state.DiskStatusOK.Load() {
-			l.state.DiskStatusOK.Store(true)
-			l.state.DiskFullLogged.Store(false)
-		}
+	maxTotal := c.MaxTotalSizeKB * sizeMultiplier
+	minFree := c.MinDiskFreeKB * sizeMultiplier
+	if !c.EnableFile || maxTotal <= 0 && minFree <= 0 {
+		l.state.DiskFullLogged.Store(false)
+		l.state.DiskStatusOK.Store(true)
 		return true
 	}
 
-	// Check available disk space
 	freeSpace, err := l.getDiskFreeSpace(dir)
 	if err != nil {
 		l.internalLog("warning - failed to check free disk space for '%s': %v\n", dir, err)
 		l.state.DiskStatusOK.Store(false)
 		return false
 	}
-
-	// Determine if cleanup is needed based on disk space and total log size
-	needsCleanupCheck := false
-	overTotal := false // the total alone asks for the cleanup
 	spaceToFree := int64(0)
-	if minFreeRequired > 0 && freeSpace < minFreeRequired {
-		needsCleanupCheck = true
-		spaceToFree = minFreeRequired - freeSpace
+	if minFree > 0 && freeSpace < minFree {
+		spaceToFree = minFree - freeSpace
 	}
-
+	overTotal := false // the total alone asks for the cleanup
 	if maxTotal > 0 {
 		dirSize, err := l.getLogDirSize(c)
 		if err != nil {
 			l.internalLog("warning - failed to check log directory size for '%s': %v\n", dir, err)
-			if l.state.DiskStatusOK.Load() {
-				l.state.DiskStatusOK.Store(false)
-			}
+			l.state.DiskStatusOK.Store(false)
 			return false
 		}
-		if dirSize > maxTotal {
-			overTotal = !needsCleanupCheck
-			needsCleanupCheck = true
-			amountOver := dirSize - maxTotal
-			if amountOver > spaceToFree {
-				spaceToFree = amountOver
-			}
+		if over := dirSize - maxTotal; over > 0 {
+			overTotal = spaceToFree == 0
+			spaceToFree = max(spaceToFree, over)
 		}
 	}
 
-	// Trigger cleanup if needed and allowed by the 'forceCleanup' flag
-	if needsCleanupCheck && forceCleanup {
+	if spaceToFree > 0 {
 		err := l.cleanOldLogs(spaceToFree)
 		// Over the total with no archive left, the active file alone exceeds
 		// it, a record larger than the total in it: rotated, it is an archive
@@ -111,7 +81,7 @@ func (l *Logger) performDiskCheck(forceCleanup bool) bool {
 						Flags: FlagDefault | FlagKV, TimeStamp: time.Now(), Level: LevelError,
 						Args: []any{
 							"msg", "log directory full or disk space low, cleanup failed",
-							"error", err.Error(),
+							"error", strings.TrimPrefix(err.Error(), "log: "),
 						},
 					})
 				}
@@ -119,25 +89,11 @@ func (l *Logger) performDiskCheck(forceCleanup bool) bool {
 			l.state.DiskStatusOK.Store(false)
 			return false
 		}
-		// Cleanup succeeded, reset flags
-		l.state.DiskFullLogged.Store(false)
-		l.state.DiskStatusOK.Store(true)
 		l.updateEarliestFileTime()
-		return true
-	} else if needsCleanupCheck {
-		// Limits exceeded, but not forcing cleanup now
-		if l.state.DiskStatusOK.Load() {
-			l.state.DiskStatusOK.Store(false)
-		}
-		return false
-	} else {
-		// Limits OK, reset flags
-		if !l.state.DiskStatusOK.Load() {
-			l.state.DiskStatusOK.Store(true)
-			l.state.DiskFullLogged.Store(false)
-		}
-		return true
 	}
+	l.state.DiskFullLogged.Store(false)
+	l.state.DiskStatusOK.Store(true)
+	return true
 }
 
 // getLogDirSize calculates the total size of the files matchesLogEntry selects
@@ -172,20 +128,12 @@ func (l *Logger) cleanOldLogs(required int64) error {
 		return nil
 	}
 	dir := c.Directory
-	ext := c.Extension
-	name := c.Name
-
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return fmtErrorf("failed to read log directory '%s' for cleanup: %w", dir, err)
 	}
 
-	// Build a list of log files eligible for deletion, excluding the active log file
-	staticLogName := name
-	if ext != "" {
-		staticLogName = name + "." + ext
-	}
-
+	staticLogName := logFileName(c)
 	type logFileMeta struct {
 		name    string
 		modTime time.Time
@@ -205,13 +153,9 @@ func (l *Logger) cleanOldLogs(required int64) error {
 	}
 
 	if len(logs) == 0 {
-		if required > 0 {
-			return fmtErrorf("no old logs available to delete in '%s', needed %d bytes", dir, required)
-		}
-		return nil
+		return fmtErrorf("no old logs available to delete in '%s', needed %d bytes", dir, required)
 	}
 
-	// Sort logs by modification time to delete the oldest ones first
 	sort.Slice(logs, func(i, j int) bool {
 		if logs[i].modTime.Equal(logs[j].modTime) {
 			return logs[i].name < logs[j].name
@@ -219,10 +163,9 @@ func (l *Logger) cleanOldLogs(required int64) error {
 		return logs[i].modTime.Before(logs[j].modTime)
 	})
 
-	// Iterate and remove files until enough space has been freed
 	var freedSpace int64
 	for _, log := range logs {
-		if required > 0 && freedSpace >= required {
+		if freedSpace >= required {
 			break
 		}
 		filePath := filepath.Join(dir, log.name)
@@ -234,7 +177,7 @@ func (l *Logger) cleanOldLogs(required int64) error {
 		l.state.TotalDeletions.Add(1)
 	}
 
-	if required > 0 && freedSpace < required {
+	if freedSpace < required {
 		return fmtErrorf("could not free enough space in '%s': freed %d bytes, needed %d bytes", dir, freedSpace, required)
 	}
 	return nil
@@ -243,30 +186,17 @@ func (l *Logger) cleanOldLogs(required int64) error {
 // updateEarliestFileTime scans the log directory for the oldest log file
 func (l *Logger) updateEarliestFileTime() {
 	c := l.getConfig()
-	dir := c.Directory
-	ext := c.Extension
-	name := c.Name
-
-	entries, err := os.ReadDir(dir)
+	entries, err := os.ReadDir(c.Directory)
 	if err != nil {
 		l.state.EarliestFileTime.Store(time.Time{})
 		return
 	}
 
 	var earliest time.Time
-	// Get the active log filename to exclude from timestamp tracking
-	staticLogName := name
-	if ext != "" {
-		staticLogName = name + "." + ext
-	}
-
+	staticLogName := logFileName(c)
 	for _, entry := range entries {
-		if !matchesLogEntry(entry, c) {
+		if !matchesLogEntry(entry, c) || entry.Name() == staticLogName {
 			continue
-		}
-		fname := entry.Name()
-		if fname == staticLogName {
-			continue // Skip the active log file
 		}
 		info, errInfo := entry.Info()
 		if errInfo != nil {
@@ -283,10 +213,7 @@ func (l *Logger) updateEarliestFileTime() {
 func (l *Logger) cleanExpiredLogs(oldest time.Time) error {
 	c := l.getConfig()
 	dir := c.Directory
-	ext := c.Extension
-	name := c.Name
-	retentionPeriodHrs := c.RetentionPeriodHrs
-	rpDuration := time.Duration(retentionPeriodHrs * float64(time.Hour))
+	rpDuration := time.Duration(c.RetentionPeriodHrs * float64(time.Hour))
 
 	if !c.EnableFile || rpDuration <= 0 {
 		return nil
@@ -301,12 +228,7 @@ func (l *Logger) cleanExpiredLogs(oldest time.Time) error {
 		return fmtErrorf("failed to read log directory '%s' for retention cleanup: %w", dir, err)
 	}
 
-	// Get the active log filename to exclude from deletion
-	staticLogName := name
-	if ext != "" {
-		staticLogName = name + "." + ext
-	}
-
+	staticLogName := logFileName(c)
 	active := l.openFileInfo()
 	for _, entry := range entries {
 		if !matchesLogEntry(entry, c) || entry.Name() == staticLogName {
@@ -340,20 +262,18 @@ func (l *Logger) openFileInfo() os.FileInfo {
 	return nil
 }
 
+// logFileName is the active file's name: {name}.{ext}, or {name} alone
+func logFileName(c *Config) string {
+	if c.Extension == "" {
+		return c.Name
+	}
+	return c.Name + "." + c.Extension
+}
+
 // getStaticLogFilePath returns the full path to the active log file
 func (l *Logger) getStaticLogFilePath() string {
 	c := l.getConfig()
-	dir := c.Directory
-	ext := c.Extension
-	name := c.Name
-
-	// Extension was validated without a leading dot
-	filename := name
-	if ext != "" {
-		filename = name + "." + ext
-	}
-
-	return filepath.Join(dir, filename)
+	return filepath.Join(c.Directory, logFileName(c))
 }
 
 // fileExists includes directories and symlinks, which also occupy archive names
@@ -380,24 +300,16 @@ func (l *Logger) generateArchiveLogFileName(timestamp time.Time) string {
 	return name
 }
 
+// openLogFile opens the configured log path, following a symlink there
 func openLogFile(c *Config) (*os.File, error) {
-	name := c.Name
-	if c.Extension != "" {
-		name += "." + c.Extension
-	}
-	fullPath := filepath.Join(c.Directory, name)
-	file, err := os.OpenFile(fullPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
-	if err != nil {
-		return nil, fmtErrorf("failed to open/create log file '%s': %w", fullPath, err)
-	}
-	return file, nil
+	file, _, err := openLogPath(filepath.Join(c.Directory, logFileName(c)), openFlags)
+	return file, err
 }
 
-// openLogPath opens the log path again after a rotation or an external change.
-// Unlike the configured first open it never follows a symlink, never blocks on
-// a FIFO, and keeps only a regular file: the path may have been replaced.
-func openLogPath(path string) (*os.File, os.FileInfo, error) {
-	file, err := os.OpenFile(path, reopenFlags, 0644)
+// openLogPath keeps only a regular file: a FIFO, a device or, opened with
+// reopenFlags after a rotation or an external change, a symlink is refused
+func openLogPath(path string, flags int) (*os.File, os.FileInfo, error) {
+	file, err := os.OpenFile(path, flags, 0644)
 	if err != nil {
 		return nil, nil, fmtErrorf("failed to open/create log file '%s': %w", path, err)
 	}
@@ -446,7 +358,7 @@ func (l *Logger) checkLogPath(now time.Time, force bool) bool {
 	if errors.Is(err, fs.ErrPermission) {
 		return true // cannot tell: keep the open file
 	}
-	newFile, info, err := openLogPath(w.path)
+	newFile, info, err := openLogPath(w.path, reopenFlags)
 	if err != nil {
 		if !w.warned {
 			w.warned = true
@@ -475,11 +387,10 @@ func (l *Logger) rotateLogFile() error {
 
 	currentFile, _ := l.state.CurrentFile.Load().(*os.File)
 	if currentFile == nil {
-		// This can happen if file logging was disabled and re-enabled
-		// No current file, just create a new one
-		newFile, info, err := openLogPath(currentPath)
+		// A failed rotation left none: create it
+		newFile, info, err := openLogPath(currentPath, reopenFlags)
 		if err != nil {
-			return fmtErrorf("failed to create log file during rotation: %w", err)
+			return err
 		}
 		l.state.CurrentFile.Store(newFile)
 		l.state.CurrentSize.Store(info.Size())
@@ -487,19 +398,15 @@ func (l *Logger) rotateLogFile() error {
 		return nil
 	}
 
-	// Close current file before renaming
+	// Closed before the rename, which Windows refuses for an open file
 	if err := currentFile.Close(); err != nil {
 		l.internalLog("failed to close log file before rotation: %v\n", err)
-		// Continue with rotation anyway
 	}
 
 	l.state.CurrentFile.Store((*os.File)(nil))
 	l.watch.unsynced = false // nothing is open to sync
 
-	// Generate a new unique name with current timestamp for the old log file
 	archivePath := filepath.Join(c.Directory, l.generateArchiveLogFileName(time.Now()))
-
-	// Rename current file to archive name
 	renameErr := os.Rename(currentPath, archivePath)
 	if errors.Is(renameErr, fs.ErrNotExist) {
 		// Removed since the last path check: nothing to archive
@@ -508,9 +415,9 @@ func (l *Logger) rotateLogFile() error {
 	}
 
 	// The static path: a new file once renamed, the same file when that failed
-	newFile, info, err := openLogPath(currentPath)
+	newFile, info, err := openLogPath(currentPath, reopenFlags)
 	if err != nil {
-		return fmtErrorf("failed to open log file after rotation: %w", err)
+		return err
 	}
 	l.state.CurrentFile.Store(newFile)
 	l.state.CurrentSize.Store(info.Size())
@@ -521,10 +428,7 @@ func (l *Logger) rotateLogFile() error {
 		return renameErr
 	}
 	l.state.TotalRotations.Add(1)
-
-	// Update earliest file time after successful rotation
 	l.updateEarliestFileTime()
-
 	return nil
 }
 

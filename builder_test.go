@@ -81,12 +81,14 @@ func TestBuilderErrorAccumulation(t *testing.T) {
 		t.Error("Build must return a nil logger on error")
 	}
 
-	// A subsequent setter must not clear the accumulated error
+	// Later setters, valid or failing, keep every earlier error
 	logger, err = NewBuilder().
 		LevelString("nonsense").
 		LevelString("info").
+		MaxSizeMB(-1).
 		Build()
-	mustErr(t, err, "Build after error recovery attempt")
+	errContains(t, err, "invalid level string", "Build after a valid setter")
+	errContains(t, err, "out of range", "Build after a second failing setter")
 	if logger != nil {
 		t.Error("Build must return a nil logger on error")
 	}

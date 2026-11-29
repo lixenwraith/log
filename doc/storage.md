@@ -1,189 +1,68 @@
 # Disk Management
 
-Comprehensive guide to log file rotation, retention policies, and disk space management.
-
-## File Rotation
-
-### Automatic Rotation
-
-Log files are automatically rotated when they reach the configured size limit in Kilobytes:
+## Rotation
 
 ```go
-logger.ApplyConfigString(
-    "max_size_kb=100000",  // Rotate at 100 MB (100,000 KB)
-)
+logger.ApplyConfigString("max_size_kb=100000") // rotate at 100 MB
 ```
 
-### Rotation Behavior
-
-1. Before each write, the logger checks whether the active file would exceed `max_size_kb`.
-2. It closes the active `{name}.{extension}` file and renames it to `{name}_{YYMMDD}_{HHMMSS}[_N].{extension}`; a file already removed leaves nothing to archive.
-3. It opens a new active file. A counter suffix avoids existing names when rotations share a second.
+1. Before each write, the logger checks whether the record would take the active file past `max_size_kb`. An empty file is never rotated, so a record larger than the limit gets a file of its own.
+2. It closes `{name}.{extension}` and renames it to `{name}_{YYMMDD}_{HHMMSS}[_N].{extension}`, the counter avoiding names already taken; a file already removed leaves nothing to archive.
+3. It opens a new active file.
 4. A rotation that fails is reported once and tried again every 100 ms of record time: a file that could not be renamed is written on under its name, past its size; while none can be opened, records drop and are counted.
 
-For example: `myapp.log` becomes `myapp_240115_143022.log`, then `myapp_240115_143022_1.log` on the next collision. Rotation does not split a record, so a single oversized record can exceed the size limit. File errors can drop records and are counted. Periodic sync, explicit `Flush`, and shutdown provide sync points; closing a file alone does not guarantee crash durability. Periodic sync runs only when the file was written since its last successful sync, so an idle logger makes no fsync calls.
+For example `myapp.log` becomes `myapp_240115_143022.log`, then `myapp_240115_143022_1.log` on a collision. Periodic sync, `Flush`, `Stop` and `Shutdown` are the sync points; closing a file alone does not guarantee crash durability. Periodic sync runs only when the file was written since its last successful sync, so an idle logger makes no fsync calls.
 
-By default, use a directory owned exclusively by this logger: cleanup, retention and the total-size limit select regular files by extension, including files from earlier runs with different base names. With `cleanup_own_files`, they select only `{name}.{extension}` and its archives (a counter of at most five digits), so loggers with other names and other programs can share the directory; files of earlier runs under other names are then left alone. Either way they exclude the active filename, the file being written under any name, directories, and symlinks. With an empty extension, only extensionless files match. Console-only configurations never perform retention deletion. Total-size and free-space limits are checked periodically and can be exceeded between checks.
+Every open of the log path keeps only a regular file and, on unix, never blocks on a FIFO. The first open, in `ApplyConfig`, follows a symlinked path; the reopens after a rotation or an external change do not.
 
-### External Edits and Rotation
+## External Edits
 
 The logger writes with `O_APPEND` to whatever file its path names. It checks the path at most once per 10 ms of record time, and at every `Flush`, at `Stop` and before a size rotation.
 
-- Edited in place: `truncate -s 0`, `: > app.log`, nano, `echo note >> app.log`, logrotate `copytruncate`.
+- Edited in place: `truncate -s 0`, `: > app.log`, nano, `echo note >> app.log`, logrotate `copytruncate`
   - The next record lands at the new end of the file; the tracked size is re-read at each check.
-- Replaced, removed or moved: vim (it saves by renaming), `sed -i`, `perl -i`, `rm`, `mv`, logrotate `create`.
+- Replaced, removed or moved: vim (it saves by renaming), `sed -i`, `perl -i`, `rm`, `mv`, logrotate `create`
   - The path is opened again, and created if missing; no signal or reopen call is needed.
   - Records written between the change and that check go to the old file: lost with a removed file, kept in a moved one.
-  - On unix the reopen never follows a symlink and keeps only a regular file. A refusal is reported once as an internal error (`SetErrorHandler`, or stderr with `internal_errors_to_stderr`), and the old handle stays in use until the path is usable. The first open in `ApplyConfig` still follows a symlinked path.
+  - On unix a symlink or a non-regular file at the path is refused, reported once as an internal error, and the old handle stays in use until the path is usable.
   - On Windows the open file cannot be renamed or removed while the logger holds it.
   - Disk heartbeats count reopens as `reopened_files`.
 - Not preventable by a writer: an editor saves the snapshot it read, overwriting records logged while it had the file open (vim and nano warn first). A note without a final newline joins the next record's line.
 
-## Disk Space Management
+## Cleanup
 
-### Space Limits
-
-The logger enforces two types of space limits:
+By default, use a directory owned by this logger alone: cleanup, retention and the total-size limit select regular files by extension, including files of earlier runs under other names. With `cleanup_own_files`, they select only `{name}.{extension}` and its archives (a counter of at most five digits), so other loggers and programs can share the directory. Either way they spare the active file under any name, directories and symlinks. With an empty extension, only extensionless files match. A console-only logger deletes nothing.
 
 ```go
 logger.ApplyConfigString(
-    "max_total_size_kb=1000",   // Total log directory size
-    "min_disk_free_mb=5000",    // Minimum free disk space
+	"max_total_size_kb=5000000", // 5 GB of log files
+	"min_disk_free_kb=500000",   // keep 500 MB free
 )
 ```
 
-### Automatic Cleanup
+When a limit is not met, the logger deletes the oldest archives until it is, counting each in the disk heartbeat's `deleted_files`. An active file that alone exceeds the total, a record larger than it, is rotated and deleted with the archives. While a cleanup cannot meet the limits, records skip the file and count as dropped; the console still gets them. The episode is reported once: to the error handler, and as an ERROR record on the console when it is enabled.
 
-When limits are exceeded, the logger:
-1. Identifies oldest log files
-2. Deletes them until space requirements are met
-3. Preserves the current active log file
-4. Increments deletion counters reported in disk heartbeats
+The limits are checked at start, every `disk_check_interval_ms` (adaptive between `min_check_interval_ms` and `max_check_interval_ms` with `enable_adaptive_interval`), after every 10 MB written and after a failed write; they can be exceeded between checks. `min_disk_free_kb` is inert where statfs is unavailable (Windows, wasm, plan9, OpenBSD, NetBSD, Solaris, illumos).
 
-An active file that alone exceeds the total, one record larger than it, is rotated and deleted with the archives. While a cleanup cannot meet the limits, records are not written to the file and count as dropped; the console still gets them. The episode is reported once: to the error handler, and as an ERROR record to the console when it is enabled.
-
-### Example Configuration
-
-```go
-// Conservative: Strict limits
-logger.ApplyConfigString(
-    "max_size_kb=500",            // 500 KB files
-    "max_total_size_kb=5000",     // 5 MB total log directory limit
-    "min_disk_free_mb=1000000",   // 1 GB free space required on disk
-)
-
-// Generous: Large files, external archival
-logger.ApplyConfigString(
-    "max_size_kb=100000",         // 100 MB files
-    "max_total_size_kb=0",        // No total limit
-    "min_disk_free_mb=10000",     // 10 MB free required
-)
-
-// Balanced: Production defaults
-logger.ApplyConfigString(
-    "max_size_kb=100000",         // 100 MB files
-    "max_total_size_kb=5000000",  // 5 GB total limit
-    "min_disk_free_mb=500000",    // 500 MB free required
-)
-```
-
-## Retention Policies
-
-### Time-Based Retention
-
-Automatically delete logs older than a specified duration:
+## Retention
 
 ```go
 logger.ApplyConfigString(
-    "retention_period_hrs=168",    // Keep 7 days
-    "retention_check_mins=60",     // Check hourly
+	"retention_period_hrs=168", // keep 7 days
+	"retention_check_mins=60",  // check hourly
 )
 ```
 
-### Retention Examples
+Every `retention_check_mins`, the files cleanup selects that were last modified more than `retention_period_hrs` ago are deleted. The size limits act regardless of age.
 
-```go
-// Daily logs, keep 30 days
-logger.ApplyConfigString(
-    "retention_period_hrs=720",    // 30 days
-    "retention_check_mins=60",     // Check hourly
-    "max_size_kb=1000000",           // 1GB daily files
-)
+## Monitoring
 
-// High-frequency logs, keep 24 hours
-logger.ApplyConfigString(
-    "retention_period_hrs=24",     // 1 day
-    "retention_check_mins=15",     // Check every 15 min
-    "max_size_kb=100000",            // 100MB files
-)
+`heartbeat_level=2` adds a DISK record to each [heartbeat](heartbeat.md):
 
-// Compliance: Keep 90 days
-logger.ApplyConfigString(
-    "retention_period_hrs=2160",   // 90 days
-    "retention_check_mins=360",    // Check every 6 hours
-    "max_total_size_kb=100000000",   // 100GB total
-)
 ```
-
-### Retention Priority
-
-When multiple policies conflict, cleanup priority is:
-1. **Disk free space** (highest priority)
-2. **Total size limit**
-3. **Retention period** (lowest priority)
-
-## Adaptive Monitoring
-
-### Adaptive Disk Checks
-
-The logger adjusts disk check frequency based on logging volume:
-
-```go
-logger.ApplyConfigString(
-    "enable_adaptive_interval=true",
-    "disk_check_interval_ms=5000",    // Base: 5 seconds
-    "min_check_interval_ms=100",      // Minimum: 100ms
-    "max_check_interval_ms=60000",    // Maximum: 1 minute
-)
-```
-
-### How It Works
-
-1. **Low Activity**: Interval increases (up to max)
-2. **High Activity**: Interval decreases (down to min)
-3. **Reactive Checks**: Immediate check after 10MB written
-
-### Monitoring Disk Usage
-
-Check disk-related heartbeat messages:
-
-```go
-logger.ApplyConfigString(
-    "heartbeat_level=2",           // Enable disk stats
-    "heartbeat_interval_s=300",    // Every 5 minutes
-)
-```
-
-Output:
-```
-2024-01-15T10:30:00Z DISK type="disk" sequence=1 rotated_files=5 deleted_files=2 reopened_files=0 total_log_size_mb="487.32" log_file_count=8 current_file_size_mb="23.45" disk_status_ok=true disk_free_mb="5234.67"
+2026-11-29T04:11:16.946700143Z DISK type=disk sequence=1 rotated_files=0 deleted_files=0 reopened_files=0 total_log_size_mb=0.00 log_file_count=1 current_file_size_mb=0.00 disk_status_ok=true disk_free_mb=60642.25
 ```
 
 ## Manual Recovery
 
-If automatic cleanup fails:
-
-```bash
-# Check disk usage
-df -h /var/log
-
-# Find large log files
-find /var/log/myapp -name "*.log" -size +100M
-
-# Manual cleanup (oldest first)
-# Review archive paths before deleting; preserve the active log file.
-find /var/log/myapp -maxdepth 1 -type f -name 'myapp_*.log' -print
-
-# Verify space
-df -h /var/log
-```
+If cleanup cannot keep up, check the volume (`df -h <log-dir>`), list the archives (`find <log-dir> -maxdepth 1 -type f -name '<name>_*.<ext>'`), and delete the oldest; the logger follows a removed active file.

@@ -99,7 +99,7 @@ func TestDiskSpaceManagement(t *testing.T) {
 	cfg.MinDiskFreeKB = 0  // isolate the total-size branch
 	mustNoErr(t, logger.ApplyConfig(cfg), "ApplyConfig")
 
-	isTrue(t, logger.performDiskCheck(true), "performDiskCheck must succeed after cleanup")
+	isTrue(t, logger.performDiskCheck(), "performDiskCheck must succeed after cleanup")
 	isTrue(t, logger.state.DiskStatusOK.Load(), "DiskStatusOK")
 
 	// Freeing 9000 bytes requires all five archives; the active file is never eligible
@@ -402,6 +402,38 @@ func TestFailedRotationIsTriedAgain(t *testing.T) {
 	equal(t, l.Dropped(), uint64(1), "dropped")
 }
 
+// A record larger than the size limit, written into an empty file, leaves no
+// empty archive behind
+func TestOversizedRecordArchivesNoEmptyFile(t *testing.T) {
+	l, path, _ := followLogger(t, 1)
+	logFlush(t, l, strings.Repeat("a", 1500), "next")
+	entries, err := os.ReadDir(filepath.Dir(path))
+	mustNoErr(t, err, "ReadDir")
+	equal(t, len(entries), 2, "the active file and one archive")
+	for _, e := range entries {
+		info, err := e.Info()
+		mustNoErr(t, err, e.Name())
+		isTrue(t, info.Size() > 0, e.Name()+" is not empty")
+	}
+}
+
+// A reconfiguration restarts a processor whose last sync failed, as when a
+// failed rotation left no file: the new directory is what recovers from it
+func TestReconfigureAfterFailedSync(t *testing.T) {
+	l, path, _ := followLogger(t, 1)
+	logFlush(t, l, strings.Repeat("a", 600))
+	dir := filepath.Dir(path)
+	mustNoErr(t, os.Rename(dir, dir+".away"), "mv directory")
+	l.Info(strings.Repeat("b", 600)) // over the size, and no directory to rotate in
+	mustEventually(t, time.Second, "record dropped", func() bool { return l.Dropped() == 1 })
+	moved := filepath.Join(t.TempDir(), "moved")
+	mustNoErr(t, l.ApplyConfigString("directory="+moved), "reconfigure")
+	logFlush(t, l, "after")
+	data, err := os.ReadFile(filepath.Join(moved, "app.log"))
+	mustNoErr(t, err, "read")
+	contains(t, string(data), "after", "record in the new directory")
+}
+
 // Flush and Stop reattach a moved log path at once, as after logrotate's create
 // mode; no record is processed in between, so only their check can reopen
 func TestFlushAndStopReattachMovedLogFile(t *testing.T) {
@@ -450,7 +482,7 @@ func TestActiveFileOverTheTotalIsRotatedOut(t *testing.T) {
 	mustNoErr(t, l.ApplyConfig(c), "ApplyConfig")
 	logFlush(t, l, strings.Repeat("a", 1500))
 	mustNoErr(t, l.Stop(5*time.Second), "Stop") // own the file state from the test goroutine
-	isTrue(t, l.performDiskCheck(true), "disk check")
+	isTrue(t, l.performDiskCheck(), "disk check")
 	fi, err := os.Stat(path)
 	mustNoErr(t, err, "active file")
 	equal(t, fi.Size(), int64(0), "active file after the rotation")

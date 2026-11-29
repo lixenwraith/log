@@ -48,6 +48,8 @@ jobs:
             target: FuzzSanitize
           - package: ./sanitizer
             target: FuzzSerializerJSON
+          - package: ./sanitizer
+            target: FuzzIndexAgreesWithRules
           - package: ./formatter
             target: FuzzFormatJSON
           - package: ./formatter

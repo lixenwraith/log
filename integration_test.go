@@ -141,7 +141,7 @@ func TestErrorRecovery(t *testing.T) {
 		cfg.MinDiskFreeKB = 1 << 40 // unsatisfiable free-space requirement
 		mustNoErr(t, logger.ApplyConfig(cfg), "ApplyConfig")
 
-		isFalse(t, logger.performDiskCheck(true), "performDiskCheck under simulated disk full")
+		isFalse(t, logger.performDiskCheck(), "performDiskCheck under simulated disk full")
 		isFalse(t, logger.state.DiskStatusOK.Load(), "DiskStatusOK")
 
 		preDropped := logger.state.DroppedLogs.Load()
@@ -156,7 +156,7 @@ func TestErrorRecovery(t *testing.T) {
 		cfg = logger.GetConfig()
 		cfg.MinDiskFreeKB = 0
 		mustNoErr(t, logger.ApplyConfig(cfg), "ApplyConfig recovery")
-		isTrue(t, logger.performDiskCheck(true), "performDiskCheck after recovery")
+		isTrue(t, logger.performDiskCheck(), "performDiskCheck after recovery")
 		isTrue(t, logger.state.DiskStatusOK.Load(), "DiskStatusOK after recovery")
 	})
 }

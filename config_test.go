@@ -81,6 +81,11 @@ func TestConfigValidate(t *testing.T) {
 		{"negative retention", func(c *Config) { c.RetentionPeriodHrs = -1 }, "retention settings cannot be negative"},
 		{"invalid heartbeat level", func(c *Config) { c.HeartbeatLevel = 4 }, "heartbeat_level must be between 0 and 3"},
 		{
+			name:      "retention enabled without check interval",
+			modify:    func(c *Config) { c.RetentionPeriodHrs = 1; c.RetentionCheckMins = 0 },
+			wantError: "retention_check_mins must be positive",
+		},
+		{
 			name:      "heartbeat enabled without interval",
 			modify:    func(c *Config) { c.HeartbeatLevel = 1; c.HeartbeatIntervalS = 0 },
 			wantError: "heartbeat_interval_s must be positive",
