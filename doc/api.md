@@ -15,7 +15,7 @@ The timeouts of `Stop` and `Shutdown` default to twice `flush_interval_ms` and b
 
 ## Logging
 
-Arguments are kept as positional values, a JSON array in JSON format; see the [logging guide](logging.md) for keyed fields and output. The trace level has no method of its own: log at `LevelTrace` with `LogContext`.
+Arguments are kept as positional values, a JSON array in JSON format; see the [logging guide](logging.md) for keyed fields and output. The trace level has no method of its own: log at `LevelTrace` with `LogContext`. The timestamps, levels and traces below are those of txt and json; the raw format writes the arguments alone.
 
 - `Debug`, `Info`, `Warn`, `Error(args ...any)`: a record at that level, traced `trace_depth` frames
 - `DebugTrace`, `InfoTrace`, `WarnTrace`, `ErrorTrace(depth int, args ...any)`: traced `depth` frames, 0 to 10, from the caller
