@@ -40,6 +40,8 @@ type Config struct {
 	CleanupOwnFiles bool `toml:"cleanup_own_files"`
 	// The first open follows a symlink at the log path; reopens never do
 	FollowSymlinks bool `toml:"follow_symlinks"`
+	// Octal permissions of created log files; created directories add x to each r
+	FileMode int64 `toml:"file_mode"`
 
 	// Timers
 	FlushIntervalMs    int64   `toml:"flush_interval_ms"`    // Interval for flushing file buffer
@@ -90,6 +92,7 @@ var defaultConfig = Config{
 
 	CleanupOwnFiles: false,
 	FollowSymlinks:  true,
+	FileMode:        0o600,
 
 	// Timers
 	FlushIntervalMs:    100,
@@ -150,6 +153,10 @@ func (c *Config) Validate() error {
 		// valid policy
 	default:
 		return fmtErrorf("invalid sanitization policy: '%s' (use raw, json, txt, or shell)", c.Sanitization)
+	}
+
+	if c.FileMode&^0o777 != 0 || c.FileMode&0o200 == 0 {
+		return fmtErrorf("file_mode must be permission bits that let the owner write: %#o", c.FileMode)
 	}
 
 	if strings.HasPrefix(c.Extension, ".") {
@@ -312,6 +319,12 @@ func applyConfigField(cfg *Config, key, value string) error {
 			return fmtErrorf("invalid boolean value for cleanup_own_files '%s': %w", value, err)
 		}
 		cfg.CleanupOwnFiles = boolVal
+	case "file_mode":
+		mode, err := strconv.ParseInt(strings.TrimPrefix(strings.ToLower(value), "0o"), 8, 64)
+		if err != nil {
+			return fmtErrorf("invalid octal value for file_mode '%s': %w", value, err)
+		}
+		cfg.FileMode = mode
 	case "follow_symlinks":
 		boolVal, err := strconv.ParseBool(value)
 		if err != nil {

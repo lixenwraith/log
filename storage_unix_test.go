@@ -50,6 +50,46 @@ func TestReopenRefusesNonRegularPath(t *testing.T) {
 	}
 }
 
+// Files and directories the logger creates take file_mode, 0600 by default,
+// directories with search added wherever it grants read; the umask applies
+func TestFileModeSetsCreatedPermissions(t *testing.T) {
+	umask := syscall.Umask(0)
+	syscall.Umask(umask)
+	for name, tc := range map[string]struct{ set, file, dir int64 }{
+		"default": {0, 0o600, 0o700},
+		"group":   {0o640, 0o640, 0o750},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := DefaultConfig()
+			c.EnableConsole = false
+			c.EnableFile = true
+			c.Directory = filepath.Join(t.TempDir(), "nested")
+			c.MaxSizeKB, c.MaxTotalSizeKB, c.MinDiskFreeKB = 1, 0, 0
+			if tc.set != 0 {
+				c.FileMode = tc.set
+			}
+			l := NewLogger()
+			mustNoErr(t, l.ApplyConfig(c), "ApplyConfig")
+			mustNoErr(t, l.Start(), "Start")
+			l.Info(strings.Repeat("a", 600))
+			l.Info(strings.Repeat("b", 600)) // the rotation creates the second file
+			mustNoErr(t, l.Shutdown(time.Second), "Shutdown")
+			equal(t, l.state.TotalRotations.Load(), uint64(1), "rotations")
+			entries, err := os.ReadDir(c.Directory)
+			mustNoErr(t, err, "ReadDir")
+			mustEqual(t, len(entries), 2, "files")
+			for _, e := range entries {
+				info, err := e.Info()
+				mustNoErr(t, err, e.Name())
+				equal(t, info.Mode().Perm(), os.FileMode(tc.file)&^os.FileMode(umask), e.Name())
+			}
+			info, err := os.Stat(c.Directory)
+			mustNoErr(t, err, "Stat")
+			equal(t, info.Mode().Perm(), os.FileMode(tc.dir)&^os.FileMode(umask), "directory")
+		})
+	}
+}
+
 // The first open follows a symlink at the log path by default, and refuses
 // one with follow_symlinks off
 func TestFirstOpenFollowsSymlinkUnlessOff(t *testing.T) {

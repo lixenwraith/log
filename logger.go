@@ -142,7 +142,7 @@ func (l *Logger) applyConfig(cfg *Config) error {
 		oldCfg.Directory != cfg.Directory || oldCfg.Name != cfg.Name || oldCfg.Extension != cfg.Extension)
 	var newFile *os.File
 	if cfg.EnableFile {
-		if err := os.MkdirAll(cfg.Directory, 0755); err != nil {
+		if err := os.MkdirAll(cfg.Directory, dirMode(cfg.FileMode)); err != nil {
 			return fmtErrorf("failed to create log directory '%s': %w", cfg.Directory, err)
 		}
 		if needsNewFile {

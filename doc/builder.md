@@ -8,7 +8,7 @@ Each setter sets the [configuration key](configuration.md) of the same name in s
 
 - Records: `Level(int64)`, `LevelString(string)`, `Format(string)`, `Sanitization(sanitizer.PolicyPreset)`, `ShowTimestamp(bool)`, `ShowLevel(bool)`, `TimestampFormat(string)`, `TraceDepth(int64)`
 - Output: `EnableConsole(bool)`, `ConsoleTarget(string)`, `EnableFile(bool)`, `InternalErrorsToStderr(bool)`
-- File: `Name(string)`, `Directory(string)`, `Extension(string)`, `CleanupOwnFiles(bool)`, `FollowSymlinks(bool)`, `RetentionPeriodHrs(float64)`, `RetentionCheckMins(float64)`
+- File: `Name(string)`, `Directory(string)`, `Extension(string)`, `CleanupOwnFiles(bool)`, `FollowSymlinks(bool)`, `FileMode(int64)`, `RetentionPeriodHrs(float64)`, `RetentionCheckMins(float64)`
 - Sizes, in KB or in MB: `MaxSizeKB`/`MaxSizeMB`, `MaxTotalSizeKB`/`MaxTotalSizeMB`, `MinDiskFreeKB`/`MinDiskFreeMB`, all `int64`
 - Timing: `BufferSize(int64)`, `FlushIntervalMs(int64)`, `EnablePeriodicSync(bool)`, `DiskCheckIntervalMs(int64)`, `EnableAdaptiveInterval(bool)`, `MinCheckIntervalMs(int64)`, `MaxCheckIntervalMs(int64)`
 - Heartbeats: `HeartbeatLevel(int64)`, `HeartbeatIntervalS(int64)`

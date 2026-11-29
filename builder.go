@@ -191,6 +191,12 @@ func (b *Builder) CleanupOwnFiles(enable bool) *Builder {
 	return b
 }
 
+// FileMode sets the octal permissions of the log files the logger creates
+func (b *Builder) FileMode(mode int64) *Builder {
+	b.cfg.FileMode = mode
+	return b
+}
+
 // FollowSymlinks sets whether the first open follows a symlink at the log path
 func (b *Builder) FollowSymlinks(follow bool) *Builder {
 	b.cfg.FollowSymlinks = follow

@@ -47,6 +47,7 @@ Each entry is `key` (type, default).
   - `min_disk_free_kb` (int64, `10000`): free space to keep on the volume; 0 disables. Inert where statfs is unavailable: Windows, wasm, plan9, OpenBSD, NetBSD, Solaris and illumos
   - `cleanup_own_files` (bool, `false`): cleanup, retention and `max_total_size_kb` consider only `{name}.{extension}` and its archives, so the directory can be shared
   - `follow_symlinks` (bool, `true`): the first open follows a symlink at the log path; off, it refuses one on unix, as the reopens always do
+  - `file_mode` (int64, `0600`): octal permissions of the log files the logger creates (`file_mode=640`); the directories it creates add search wherever read is granted, 0600 making 0700 and 0640 making 0750. It must let the owner write; the umask still applies, and existing files and directories keep their permissions
   - `retention_period_hrs` (float64, `0`, restart): delete archives older than this; 0 disables
   - `retention_check_mins` (float64, `60`, restart): retention check interval, positive while retention is on
 - Timing

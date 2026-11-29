@@ -307,14 +307,20 @@ func openLogFile(c *Config) (*os.File, error) {
 	if c.FollowSymlinks {
 		flags = openFlags
 	}
-	file, _, err := openLogPath(filepath.Join(c.Directory, logFileName(c)), flags)
+	file, _, err := openLogPath(filepath.Join(c.Directory, logFileName(c)), flags, os.FileMode(c.FileMode))
 	return file, err
+}
+
+// dirMode is the mode of a directory the logger creates: fileMode with search
+// added wherever it grants read, so 0600 makes 0700 and 0640 makes 0750
+func dirMode(fileMode int64) os.FileMode {
+	return os.FileMode(fileMode | (fileMode&0o444)>>2)
 }
 
 // openLogPath keeps only a regular file: a FIFO, a device or, opened with
 // reopenFlags after a rotation or an external change, a symlink is refused
-func openLogPath(path string, flags int) (*os.File, os.FileInfo, error) {
-	file, err := os.OpenFile(path, flags, 0644)
+func openLogPath(path string, flags int, perm os.FileMode) (*os.File, os.FileInfo, error) {
+	file, err := os.OpenFile(path, flags, perm)
 	if err != nil {
 		return nil, nil, fmtErrorf("failed to open/create log file '%s': %w", path, err)
 	}
@@ -363,7 +369,7 @@ func (l *Logger) checkLogPath(now time.Time, force bool) bool {
 	if errors.Is(err, fs.ErrPermission) {
 		return true // cannot tell: keep the open file
 	}
-	newFile, info, err := openLogPath(w.path, reopenFlags)
+	newFile, info, err := openLogPath(w.path, reopenFlags, os.FileMode(l.getConfig().FileMode))
 	if err != nil {
 		if !w.warned {
 			w.warned = true
@@ -393,7 +399,7 @@ func (l *Logger) rotateLogFile() error {
 	currentFile, _ := l.state.CurrentFile.Load().(*os.File)
 	if currentFile == nil {
 		// A failed rotation left none: create it
-		newFile, info, err := openLogPath(currentPath, reopenFlags)
+		newFile, info, err := openLogPath(currentPath, reopenFlags, os.FileMode(c.FileMode))
 		if err != nil {
 			return err
 		}
@@ -420,7 +426,7 @@ func (l *Logger) rotateLogFile() error {
 	}
 
 	// The static path: a new file once renamed, the same file when that failed
-	newFile, info, err := openLogPath(currentPath, reopenFlags)
+	newFile, info, err := openLogPath(currentPath, reopenFlags, os.FileMode(c.FileMode))
 	if err != nil {
 		return err
 	}
