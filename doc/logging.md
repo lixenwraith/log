@@ -51,16 +51,16 @@ Choose context keys distinct from `time`, `level`, `trace`, `message` and `field
 
 ## Formats
 
-- `txt`: human-readable; a value with spaces, quotes or shell and syntax characters is quoted
+- `txt`: human-readable; a value that is empty, or holds spaces, quotes, shell and syntax characters or non-printable runes, is quoted
 
   ```
   2026-11-29T04:20:08.375228413Z INFO "User login" user_id 42 ip 192.0.2.10
   ```
 
 - `json`: one object per line, shown above
-- `raw`, the default: the arguments space-separated with no metadata and no newline, for a host that frames its own output; `Write` produces the same while also bypassing sanitization
+- `raw`, the default: the arguments space-separated with no metadata, then one newline unless they end in one already; `Write` writes its arguments exactly, bypassing format and sanitization and adding no newline, for a host that frames its own output
 
-The format adds no escaping to txt values beyond quoting: with `sanitization=raw`, the default, a newline in a value starts a new line. Set `sanitization=txt` to hex-encode control characters, see [formatting](formatting.md).
+Like json, txt escapes after the sanitization policy: a quoted value escapes `"`, `\`, control characters and the line separators U+2028 and U+2029 as a JSON string does, so a record is one line whatever the policy. `sanitization=txt` hex-encodes non-printable runes before that, see [formatting](formatting.md).
 
 ## Traces
 

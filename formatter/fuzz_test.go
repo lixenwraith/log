@@ -13,7 +13,7 @@ import (
 )
 
 func FuzzFormatJSON(f *testing.F) {
-	for _, s := range []string{"", "safe", "\xff\n\"\\", "\u0085\x1b[0m", "世界"} {
+	for _, s := range []string{"", "safe", "\xff\n\"\\", "\u0085\x1b[0m", "世界", "\x7f\u2028"} {
 		f.Add(s, s, s, uint64(0), uint8(0))
 	}
 	f.Fuzz(func(t *testing.T, value, key, layout string, bits uint64, mode uint8) {
@@ -38,6 +38,12 @@ func FuzzFormatJSON(f *testing.F) {
 		if !utf8.Valid(data) || !json.Valid(data) || bytes.Count(data, []byte{'\n'}) != 1 || data[len(data)-1] != '\n' {
 			t.Fatalf("invalid JSON record %q", data)
 		}
+		// Every string is quoted as txt quotes: no control rune or line separator
+		for _, r := range string(data[:len(data)-1]) {
+			if unicode.IsControl(r) || r == '\u2028' || r == '\u2029' {
+				t.Fatalf("raw %U in %q", r, data)
+			}
+		}
 		if second := fm.AppendFormatCtx(nil, Context{Tag: value}, flags, testStamp, int64(bits), value, args); !bytes.Equal(data, second) {
 			t.Fatal("non-deterministic formatter")
 		}
@@ -45,18 +51,22 @@ func FuzzFormatJSON(f *testing.F) {
 }
 
 func FuzzFormatTextPolicy(f *testing.F) {
-	for _, s := range []string{"", "\n\r\x1b[31m", "\xff<00>\u0085", "a=b \"c\""} {
+	for _, s := range []string{"", "\n\r\x1b[31m", "\xff<00>\u0085", "a=b \"c\"", "a\u2028b\u2029"} {
 		f.Add(s, s, s)
 	}
+	// Whatever the policy a txt record holds no control rune or line separator
+	// but its terminator; under PolicyTxt no other non-printable rune either
 	f.Fuzz(func(t *testing.T, value, key, layout string) {
-		fm := New(sanitizer.New().Policy(sanitizer.PolicyTxt)).Type("txt").TimestampFormat(layout).ContextKeys(key, key)
-		out := fm.AppendFormatCtx(nil, Context{Tag: value}, FlagDefault|FlagKV, testStamp, 0, value, []any{key, value})
-		if !bytes.HasSuffix(out, []byte{'\n'}) {
-			t.Fatal("missing terminator")
-		}
-		for _, r := range string(out[:len(out)-1]) {
-			if unicode.IsControl(r) || !unicode.IsPrint(r) {
-				t.Fatalf("unsafe rune %U in %q", r, out)
+		for _, policy := range []sanitizer.PolicyPreset{sanitizer.PolicyTxt, sanitizer.PolicyRaw} {
+			fm := New(sanitizer.New().Policy(policy)).Type("txt").TimestampFormat(layout).ContextKeys(key, key)
+			out := fm.AppendFormatCtx(nil, Context{Tag: value}, FlagDefault|FlagKV, testStamp, 0, value, []any{key, value})
+			if !bytes.HasSuffix(out, []byte{'\n'}) {
+				t.Fatal("missing terminator")
+			}
+			for _, r := range string(out[:len(out)-1]) {
+				if unicode.IsControl(r) || r == '\u2028' || r == '\u2029' || policy == sanitizer.PolicyTxt && !unicode.IsPrint(r) {
+					t.Fatalf("%s: unsafe rune %U in %q", policy, r, out)
+				}
 			}
 		}
 	})

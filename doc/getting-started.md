@@ -26,7 +26,7 @@ import (
 func main() {
 	logger := log.NewLogger()
 
-	// File output is off by default; format=raw, the default, adds no newline
+	// File output is off by default; txt adds the time and level raw leaves out
 	err := logger.ApplyConfigString("directory=/var/log/myapp", "enable_file=true", "format=txt")
 	if err != nil {
 		panic(fmt.Errorf("failed to apply logger config: %w", err))
