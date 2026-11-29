@@ -34,7 +34,7 @@ func FuzzSanitize(f *testing.F) {
 }
 
 func FuzzSerializerJSON(f *testing.F) {
-	for _, s := range []string{"", "\xff\xfe\x00", "a\"\\\nb", "\u0085", "世界"} {
+	for _, s := range []string{"", "\xff\xfe\x00", "a\"\\\nb", "\u0085", "世界", "\x7f\u2028"} {
 		f.Add(s, uint8(0))
 	}
 	f.Fuzz(func(t *testing.T, input string, policy uint8) {
@@ -48,6 +48,11 @@ func FuzzSerializerJSON(f *testing.F) {
 		data := out[len("prefix:"):]
 		if !utf8.Valid(data) || !json.Valid(data) {
 			t.Fatalf("invalid JSON string %q", data)
+		}
+		for _, r := range string(data) {
+			if unicode.IsControl(r) || r == '\u2028' || r == '\u2029' {
+				t.Fatalf("raw %U in %q", r, data)
+			}
 		}
 		var got, want string
 		if err := json.Unmarshal(data, &got); err != nil {
@@ -135,7 +140,7 @@ func FuzzIndexAgreesWithRules(f *testing.F) {
 		}
 		quotes := input == ""
 		for _, r := range input {
-			quotes = quotes || unicode.IsSpace(r) || !unicode.IsPrint(r) || strings.ContainsRune("\"'\\$`!&|;()<>*?[]{}~#%=", r)
+			quotes = quotes || unicode.IsSpace(r) || !unicode.IsPrint(r) || r == utf8.RuneError || strings.ContainsRune("\"'\\$`!&|;()<>*?[]{}~#%=", r)
 		}
 		if got := NewSerializer("txt", nil).NeedsQuotes(input); got != quotes {
 			t.Fatalf("NeedsQuotes(%q) = %v, want %v", input, got, quotes)

@@ -6,7 +6,6 @@
 package formatter
 
 import (
-	"encoding/json/jsontext"
 	"fmt"
 	"math"
 	"strconv"
@@ -65,7 +64,7 @@ type ContextKeys struct {
 	Vals [ContextSlots]string
 }
 
-// New creates a formatter with the provided sanitizer
+// New returns a txt formatter over s, or over a sanitizer without rules
 func New(s ...*sanitizer.Sanitizer) *Formatter {
 	var san *sanitizer.Sanitizer
 	if len(s) > 0 && s[0] != nil {
@@ -87,7 +86,7 @@ func New(s ...*sanitizer.Sanitizer) *Formatter {
 	}
 }
 
-// ContextKeys sets the record keys used for Context values
+// ContextKeys names the record keys of a Context's tag and values
 func (f *Formatter) ContextKeys(tag string, vals ...string) *Formatter {
 	f.ctxKeys = ContextKeys{Tag: tag}
 	for i := 0; i < len(vals) && i < ContextSlots; i++ {
@@ -114,7 +113,7 @@ func (f *Formatter) Type(format string) *Formatter {
 	return f
 }
 
-// TimestampFormat sets the timestamp format string
+// TimestampFormat sets the time layout; an empty one is ignored
 func (f *Formatter) TimestampFormat(format string) *Formatter {
 	if format != "" {
 		f.timestampFormat = format
@@ -122,13 +121,13 @@ func (f *Formatter) TimestampFormat(format string) *Formatter {
 	return f
 }
 
-// ShowLevel sets whether to include level in output
+// ShowLevel sets whether the level shows when no flag decides it
 func (f *Formatter) ShowLevel(show bool) *Formatter {
 	f.showLevel = show
 	return f
 }
 
-// ShowTimestamp sets whether to include timestamp in output
+// ShowTimestamp sets whether the timestamp shows when no flag decides it
 func (f *Formatter) ShowTimestamp(show bool) *Formatter {
 	f.showTimestamp = show
 	return f
@@ -276,7 +275,6 @@ func (f *Formatter) AppendArgs(dst []byte, args ...any) []byte {
 	return dst
 }
 
-// appendValue converts one value using the selected serializer.
 func (f *Formatter) appendValue(dst []byte, v any, serializer *sanitizer.Serializer, needsSpace bool) []byte {
 	if needsSpace && len(dst) > 0 {
 		dst = append(dst, ' ')
@@ -338,7 +336,7 @@ func appendFloat(dst []byte, value float64, bits int, serializer *sanitizer.Seri
 	return strconv.AppendFloat(dst, value, 'f', -1, bits)
 }
 
-// LevelToString converts integer level values to string
+// LevelToString names a level, LEVEL(n) when it has no name
 func LevelToString(level int64) string {
 	switch level {
 	case -8:
@@ -362,9 +360,12 @@ func LevelToString(level int64) string {
 	}
 }
 
+// keyQuote quotes a context key as every json string is quoted, with no policy
+var keyQuote = sanitizer.NewSerializer("json", nil)
+
 // appendJSONKey writes a quoted literal key followed by ':'
 func appendJSONKey(dst []byte, key string) []byte {
-	dst, _ = jsontext.AppendQuote(dst, key)
+	keyQuote.WriteString(&dst, key)
 	return append(dst, ':')
 }
 
@@ -381,7 +382,6 @@ func isKV(args []any) bool {
 	return true
 }
 
-// appendJSON unifies JSON output over a caller-provided buffer
 func (f *Formatter) appendJSON(dst []byte, ctx Context, flags int64, timestamp time.Time, level int64, trace string, args []any, serializer *sanitizer.Serializer) []byte {
 	dst = append(dst, '{')
 	needsComma := false
@@ -433,7 +433,7 @@ func (f *Formatter) appendJSON(dst []byte, ctx Context, flags int64, timestamp t
 		needsComma = true
 	}
 
-	// Handle structured JSON if flag is set and args match pattern
+	// Structured only for a message and a map; other args take the paths below
 	if flags&FlagStructuredJSON != 0 && len(args) >= 2 {
 		if message, ok := args[0].(string); ok {
 			if fields, ok := args[1].(map[string]any); ok {
@@ -489,13 +489,12 @@ func (f *Formatter) appendJSON(dst []byte, ctx Context, flags int64, timestamp t
 	return dst
 }
 
-// appendTxt handles txt format output over a caller-provided buffer
 func (f *Formatter) appendTxt(dst []byte, ctx Context, flags int64, timestamp time.Time, level int64, trace string, args []any, serializer *sanitizer.Serializer) []byte {
 	needsSpace := false
 
 	if flags&FlagShowTimestamp != 0 {
 		var stamp [128]byte
-		dst = controlEscape.AppendSanitize(dst, f.sanitizer.Sanitize(string(timestamp.AppendFormat(stamp[:0], f.timestampFormat))))
+		dst = f.appendBare(dst, string(timestamp.AppendFormat(stamp[:0], f.timestampFormat)))
 		needsSpace = true
 	}
 
@@ -533,7 +532,7 @@ func (f *Formatter) appendTxt(dst []byte, ctx Context, flags int64, timestamp ti
 		if needsSpace {
 			dst = append(dst, ' ')
 		}
-		dst = controlEscape.AppendSanitize(dst, f.sanitizer.Sanitize(trace))
+		dst = f.appendBare(dst, trace)
 		needsSpace = true
 	}
 
@@ -558,9 +557,24 @@ func (f *Formatter) appendTxt(dst []byte, ctx Context, flags int64, timestamp ti
 	return dst
 }
 
-// controlEscape is txt's transport for the timestamp and trace, never quoted:
-// their control characters and line separators are escaped as in a quoted value
-var controlEscape = sanitizer.New().Rule(sanitizer.FilterControl|sanitizer.FilterLineSeparator, sanitizer.TransformJSONEscape)
+// bareEscape is txt's transport for the timestamp and trace, never quoted:
+// backslashes, control characters and line separators escaped as in quotes
+var bareEscape = sanitizer.New().Rule(sanitizer.FilterControl|sanitizer.FilterLineSeparator, sanitizer.TransformJSONEscape).
+	RuleFunc(func(r rune) bool { return r == '\\' }, sanitizer.TransformJSONEscape)
+
+// appendBare writes the timestamp or trace through the policy, then through
+// bareEscape only when a byte may need it: an ASCII field costs no allocation
+func (f *Formatter) appendBare(dst []byte, s string) []byte {
+	mark := len(dst)
+	dst = f.sanitizer.AppendSanitize(dst, s)
+	for _, c := range dst[mark:] {
+		if c < 0x20 || c >= 0x7f || c == '\\' {
+			field := string(dst[mark:])
+			return bareEscape.AppendSanitize(dst[:mark], field)
+		}
+	}
+	return dst
+}
 
 // maxKeptBuffer bounds the buffer a buffered call leaves for the next: a rare
 // large record's is not held for the formatter's life
@@ -574,7 +588,7 @@ func (f *Formatter) scratch() []byte {
 	return f.buf[:0]
 }
 
-// Reset clears the internal buffer for reuse
+// Reset empties the internal buffer and keeps its capacity
 func (f *Formatter) Reset() {
 	f.buf = f.buf[:0]
 }

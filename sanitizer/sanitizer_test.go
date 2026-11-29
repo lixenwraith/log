@@ -242,6 +242,25 @@ func TestSerializerWriteString(t *testing.T) {
 		buf = nil
 		se.WriteString(&buf, "héllo 世界")
 		eq(t, string(buf), `"héllo 世界"`, "UTF-8 passthrough")
+
+		buf = nil
+		se.WriteString(&buf, "a\x7f\u0085\u009b\u2028\u2029")
+		eq(t, string(buf), `"a\u007f\u0085\u009b\u2028\u2029"`, "escaped as txt escapes")
+	})
+
+	t.Run("json structured strings escape the controls Marshal leaves raw", func(t *testing.T) {
+		se := NewSerializer("json", New())
+		var buf []byte
+		if err := se.WriteJSON(&buf, map[string]any{"k\u0085": "v\x7f&\u2028"}); err != nil {
+			t.Fatal(err)
+		}
+		eq(t, string(buf), `{"k\u0085":"v\u007f&\u2028"}`, "requoted")
+
+		buf = nil
+		if err := se.WriteJSON(&buf, map[string]any{"a": "x&y"}); err != nil {
+			t.Fatal(err)
+		}
+		eq(t, string(buf), `{"a":"x\u0026y"}`, "Marshal output kept")
 	})
 
 	t.Run("json applies sanitizer before escaping", func(t *testing.T) {
@@ -255,13 +274,12 @@ func TestSerializerWriteString(t *testing.T) {
 func TestSerializerScalars(t *testing.T) {
 	san := New()
 
-	t.Run("numbers and booleans", func(t *testing.T) {
+	t.Run("booleans", func(t *testing.T) {
 		se := NewSerializer("json", san)
 		var buf []byte
-		se.WriteNumber(&buf, "42")
 		se.WriteBool(&buf, true)
 		se.WriteBool(&buf, false)
-		eq(t, string(buf), "42truefalse", "scalars are unquoted")
+		eq(t, string(buf), "truefalse", "booleans are unquoted")
 	})
 
 	t.Run("nil per format", func(t *testing.T) {

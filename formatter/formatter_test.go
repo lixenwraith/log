@@ -197,6 +197,12 @@ func TestTraceHandling(t *testing.T) {
 		}
 	})
 
+	t.Run("txt escapes a backslash too, so escapes are unambiguous", func(t *testing.T) {
+		f := New(sanitizer.New()).Type("txt").ShowTimestamp(false).ShowLevel(false)
+		eq(t, string(f.Format(0, testStamp, 0, `a\nb`, nil)), `a\\nb`+"\n", "literal backslash")
+		eq(t, string(f.Format(0, testStamp, 0, "a\nb", nil)), `a\nb`+"\n", "newline")
+	})
+
 	t.Run("empty trace is omitted", func(t *testing.T) {
 		f := New(sanitizer.New()).Type("json")
 		result := unmarshalRecord(t, f.Format(FlagDefault, testStamp, 0, "", []any{"msg"}))

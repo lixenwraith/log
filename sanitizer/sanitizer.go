@@ -7,7 +7,6 @@ package sanitizer
 import (
 	"encoding/hex"
 	"encoding/json"
-	"encoding/json/jsontext"
 	"fmt"
 	"reflect"
 	"strconv"
@@ -29,7 +28,7 @@ const (
 const (
 	TransformStrip      uint64 = 1 << iota // Removes the character
 	TransformHexEncode                     // Encodes the character's UTF-8 bytes as "<XXYY>"
-	TransformJSONEscape                    // Escapes the character with JSON-style backslashes (e.g., '\n', '\u0000')
+	TransformJSONEscape                    // Escapes quotes, backslashes, controls and line separators as JSON does ('\n', '\u2028'), keeping other runes
 )
 
 // PolicyPreset defines pre-configured sanitization policies
@@ -43,7 +42,6 @@ const (
 	PolicyShell PolicyPreset = "shell" // Lossy text filter; not shell quoting
 )
 
-// rule represents a single sanitization rule
 type rule struct {
 	fn        func(rune) bool // predicate rules (RuleFunc)
 	filter    uint64
@@ -57,7 +55,6 @@ func (rl rule) matches(r rune) bool {
 	return matchesFilter(r, rl.filter)
 }
 
-// policyRules contains pre-configured rules for each policy
 var policyRules = map[PolicyPreset][]rule{
 	PolicyRaw: {},
 	PolicyTxt: {
@@ -74,29 +71,27 @@ type Sanitizer struct {
 	ascii [utf8.RuneSelf]bool // the ASCII runes some rule matches
 }
 
-// New creates a new Sanitizer instance
 func New() *Sanitizer {
 	return &Sanitizer{
 		rules: []rule{},
 	}
 }
 
-// Rule adds a custom rule to the sanitizer (appended, earliest rule applies first)
+// Rule adds a rule after the others; the earliest rule matching a rune decides it
 func (s *Sanitizer) Rule(filter uint64, transform uint64) *Sanitizer {
-	// Append rule in natural order
 	s.rules = append(s.rules, rule{filter: filter, transform: transform})
 	s.index()
 	return s
 }
 
-// RuleFunc adds a predicate-based rule (appended, earliest rule applies first)
+// RuleFunc adds a predicate rule after the others, as Rule does
 func (s *Sanitizer) RuleFunc(fn func(rune) bool, transform uint64) *Sanitizer {
 	s.rules = append(s.rules, rule{fn: fn, transform: transform})
 	s.index()
 	return s
 }
 
-// Policy applies a pre-configured policy (appended)
+// Policy adds a preset's rules after the others; an unknown preset adds none
 func (s *Sanitizer) Policy(preset PolicyPreset) *Sanitizer {
 	if rules, ok := policyRules[preset]; ok {
 		s.rules = append(s.rules, rules...)
@@ -169,7 +164,11 @@ func normalizeUTF8(data string) string {
 	if utf8.ValidString(data) {
 		return data
 	}
-	return strings.ToValidUTF8(data, "\ufffd")
+	b := make([]byte, 0, len(data)+8)
+	for _, r := range data { // a malformed byte ranges as one U+FFFD, as encoding/json writes it
+		b = utf8.AppendRune(b, r)
+	}
+	return string(b)
 }
 
 // firstMatch returns the byte index of the first rune matching any rule, -1 if none
@@ -207,7 +206,6 @@ func (s *Sanitizer) appendSanitized(dst []byte, data string) []byte {
 	return dst
 }
 
-// matchesFilter checks if a rune matches any filter in the mask
 func matchesFilter(r rune, filterMask uint64) bool {
 	if filterMask&FilterNonPrintable != 0 && !strconv.IsPrint(r) ||
 		filterMask&FilterControl != 0 && unicode.IsControl(r) ||
@@ -225,7 +223,6 @@ func matchesFilter(r rune, filterMask uint64) bool {
 	return false
 }
 
-// applyTransform applies the specified transform to the buffer
 func applyTransform(buf *[]byte, r rune, transformMask uint64) {
 	switch {
 	case (transformMask & TransformStrip) != 0:
@@ -271,7 +268,8 @@ type Serializer struct {
 	format    string
 }
 
-// NewSerializer creates a handler with format-specific behavior
+// NewSerializer writes for format, txt when it is unknown, through san or a
+// sanitizer without rules when san is nil
 func NewSerializer(format string, san *Sanitizer) *Serializer {
 	if san == nil {
 		san = New()
@@ -294,7 +292,7 @@ func (se *Serializer) WriteString(buf *[]byte, s string) {
 		*buf = append(*buf, se.sanitizer.Sanitize(s)...)
 
 	case "txt":
-		sanitized := normalizeUTF8(se.sanitizer.Sanitize(s))
+		sanitized := se.sanitizer.Sanitize(s)
 		if se.NeedsQuotes(sanitized) {
 			*buf = append(*buf, '"')
 			*buf = appendQuoted(*buf, sanitized)
@@ -304,26 +302,52 @@ func (se *Serializer) WriteString(buf *[]byte, s string) {
 		}
 
 	case "json":
-		// AppendQuote always produces valid UTF-8 JSON. Its error only reports
-		// replacement of malformed UTF-8, which is intentional for log output.
-		*buf, _ = jsontext.AppendQuote(*buf, se.sanitizer.Sanitize(s))
+		*buf = append(*buf, '"')
+		*buf = appendQuoted(*buf, se.sanitizer.Sanitize(s))
+		*buf = append(*buf, '"')
 
 	}
 }
 
 // appendQuoted escapes the quote, the backslash, control characters and the
-// line separators as JSON does, so a quoted txt value is a valid JSON string
+// line separators as JSON does, and replaces malformed UTF-8: the quoting of
+// every txt and json string
 func appendQuoted(dst []byte, s string) []byte {
 	start := 0
-	for i, r := range s {
-		if r == '"' || r == '\\' || matchesFilter(r, FilterControl|FilterLineSeparator) {
+	for i := 0; i < len(s); {
+		if c := s[i]; c < utf8.RuneSelf {
+			if quoteEscapes[c] {
+				dst = append(dst, s[start:i]...)
+				applyTransform(&dst, rune(c), TransformJSONEscape)
+				start = i + 1
+			}
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if r == utf8.RuneError && size == 1 { // malformed: U+FFFD, as encoding/json writes it
+			dst = append(append(dst, s[start:i]...), "\ufffd"...)
+			start = i + 1
+		} else if matchesFilter(r, quotedFilters) {
 			dst = append(dst, s[start:i]...)
 			applyTransform(&dst, r, TransformJSONEscape)
-			start = i + utf8.RuneLen(r)
+			start = i + size
 		}
+		i += size
 	}
 	return append(dst, s[start:]...)
 }
+
+// quotedFilters match the runes appendQuoted escapes besides the quote and
+// the backslash; quoteEscapes caches their verdict on the ASCII runes
+const quotedFilters = FilterControl | FilterLineSeparator
+
+var quoteEscapes = func() (t [utf8.RuneSelf]bool) {
+	for c := range t {
+		t[c] = c == '"' || c == '\\' || matchesFilter(rune(c), quotedFilters)
+	}
+	return
+}()
 
 // WriteNumber writes a valid JSON number as it is, anything else as the
 // format's string, so a txt number cannot break its record either
@@ -335,12 +359,11 @@ func (se *Serializer) WriteNumber(buf *[]byte, n string) {
 	*buf = append(*buf, n...)
 }
 
-// WriteBool writes a boolean value
 func (se *Serializer) WriteBool(buf *[]byte, b bool) {
 	*buf = strconv.AppendBool(*buf, b)
 }
 
-// WriteNil writes a nil value
+// WriteNil writes nil in raw and null otherwise
 func (se *Serializer) WriteNil(buf *[]byte) {
 	switch se.format {
 	case "raw":
@@ -350,7 +373,7 @@ func (se *Serializer) WriteNil(buf *[]byte) {
 	}
 }
 
-// WriteComplex writes complex types
+// WriteComplex writes any other value as %+v text, as a string
 func (se *Serializer) WriteComplex(buf *[]byte, v any) {
 	// fmt recursively traverses maps and slices without cycle detection. Bound
 	// that traversal before calling it; scalar and Stringer paths are separate.
@@ -401,13 +424,15 @@ func boundedValue(v reflect.Value, depth int, budget *int) bool {
 }
 
 // WriteJSON marshals v with encoding/json semantics, then applies the content
-// policy to every JSON string (including nested keys). On error buf is unchanged.
+// policy to every JSON string (including nested keys), and the quoting of
+// WriteString to a string holding the DEL or C1 controls Marshal leaves raw.
+// On error buf is unchanged.
 func (se *Serializer) WriteJSON(buf *[]byte, v any) error {
 	data, err := json.Marshal(v)
 	if err != nil {
 		return err
 	}
-	if len(se.sanitizer.rules) == 0 {
+	if len(se.sanitizer.rules) == 0 && !hasRawControl(data) {
 		*buf = append(*buf, data...)
 		return nil
 	}
@@ -426,9 +451,9 @@ func (se *Serializer) WriteJSON(buf *[]byte, v any) error {
 			}
 			end++
 		}
-		// A token without an escape that no rule matches is already what the
-		// policy and the quoting write: it stays among the bytes copied
-		if !escaped && se.sanitizer.firstMatch(text[i+1:end]) < 0 {
+		// Marshal's escapes are the transport's but for DEL and C1, so a token
+		// without those, and without an escape or a match to decode, is copied
+		if !hasRawControl(data[i+1:end]) && (len(se.sanitizer.rules) == 0 || !escaped && se.sanitizer.firstMatch(text[i+1:end]) < 0) {
 			i = end
 			continue
 		}
@@ -443,6 +468,17 @@ func (se *Serializer) WriteJSON(buf *[]byte, v any) error {
 	return nil
 }
 
+// hasRawControl reports a DEL or C1 control in valid UTF-8, where a C1 control
+// is a 0xc2 lead byte before 0x80 to 0x9f
+func hasRawControl(b []byte) bool {
+	for i, c := range b {
+		if c == 0x7f || c == 0xc2 && i+1 < len(b) && b[i+1] <= 0x9f {
+			return true
+		}
+	}
+	return false
+}
+
 // quoteASCII marks the ASCII runes that make a txt value need quotes: space,
 // control characters, and the shell and syntax specials
 var quoteASCII = func() (t [utf8.RuneSelf]bool) {
@@ -453,7 +489,7 @@ var quoteASCII = func() (t [utf8.RuneSelf]bool) {
 	return
 }()
 
-// NeedsQuotes determines if quoting is needed
+// NeedsQuotes reports whether WriteString quotes s: always in json, never in raw
 func (se *Serializer) NeedsQuotes(s string) bool {
 	switch se.format {
 	case "json":
@@ -469,7 +505,8 @@ func (se *Serializer) NeedsQuotes(s string) bool {
 				}
 				continue
 			}
-			if unicode.IsSpace(r) || !unicode.IsPrint(r) {
+			// U+FFFD too, for a malformed byte is quoted to be replaced
+			if unicode.IsSpace(r) || !unicode.IsPrint(r) || r == utf8.RuneError {
 				return true
 			}
 		}

@@ -51,7 +51,7 @@ Choose context keys distinct from `time`, `level`, `trace`, `message` and `field
 
 ## Formats
 
-- `txt`: human-readable; a value with spaces, quotes or shell and syntax characters is quoted
+- `txt`: human-readable; a value with spaces, quotes, shell and syntax characters or non-printable runes is quoted
 
   ```
   2026-11-29T04:20:08.375228413Z INFO "User login" user_id 42 ip 192.0.2.10

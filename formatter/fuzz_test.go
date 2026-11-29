@@ -13,7 +13,7 @@ import (
 )
 
 func FuzzFormatJSON(f *testing.F) {
-	for _, s := range []string{"", "safe", "\xff\n\"\\", "\u0085\x1b[0m", "世界"} {
+	for _, s := range []string{"", "safe", "\xff\n\"\\", "\u0085\x1b[0m", "世界", "\x7f\u2028"} {
 		f.Add(s, s, s, uint64(0), uint8(0))
 	}
 	f.Fuzz(func(t *testing.T, value, key, layout string, bits uint64, mode uint8) {
@@ -37,6 +37,12 @@ func FuzzFormatJSON(f *testing.F) {
 		data := out[len(prefix):]
 		if !utf8.Valid(data) || !json.Valid(data) || bytes.Count(data, []byte{'\n'}) != 1 || data[len(data)-1] != '\n' {
 			t.Fatalf("invalid JSON record %q", data)
+		}
+		// Every string is quoted as txt quotes: no control rune or line separator
+		for _, r := range string(data[:len(data)-1]) {
+			if unicode.IsControl(r) || r == '\u2028' || r == '\u2029' {
+				t.Fatalf("raw %U in %q", r, data)
+			}
 		}
 		if second := fm.AppendFormatCtx(nil, Context{Tag: value}, flags, testStamp, int64(bits), value, args); !bytes.Equal(data, second) {
 			t.Fatal("non-deterministic formatter")
