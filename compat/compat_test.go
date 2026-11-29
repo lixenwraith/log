@@ -357,6 +357,7 @@ func TestFiberAdapter(t *testing.T) {
 		WithFiberPanicHandler(func(msg string) { panicCalled = true }),
 	)
 	mustNoErr(t, err, "BuildFiber")
+	logger.SetLevel(log.LevelTrace)
 
 	adapter.Tracef("fiber trace id=%d", 1)
 	adapter.Debugf("fiber debug id=%d", 2)
@@ -371,7 +372,7 @@ func TestFiberAdapter(t *testing.T) {
 	eq(t, len(lines), 7, "record count")
 
 	expected := []struct{ level, msg string }{
-		{"DEBUG", "fiber trace id=1"},
+		{"TRACE", "fiber trace id=1"},
 		{"DEBUG", "fiber debug id=2"},
 		{"INFO", "fiber info id=3"},
 		{"WARN", "fiber warn id=4"},
@@ -385,10 +386,6 @@ func TestFiberAdapter(t *testing.T) {
 		eq(t, level, expected[i].level, "level")
 		checkFields(t, fields, []any{"msg", expected[i].msg, "source", "fiber"}, expected[i].msg)
 	}
-
-	// Trace maps onto debug and is distinguished by an extra field
-	_, traceFields := recordOf(t, lines[0])
-	checkFields(t, traceFields, []any{"msg", "fiber trace id=1", "source", "fiber", "level", "trace"}, "trace marker")
 
 	if !fatalCalled {
 		t.Error("custom fatal handler was not invoked")

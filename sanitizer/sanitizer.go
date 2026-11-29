@@ -1,10 +1,7 @@
-// Package sanitizer provides a fluent and composable interface for sanitizing
-// strings based on configurable rules using bitwise filter flags and transforms.
-//
-// Concurrency contract: a Sanitizer is immutable after configuration.
-// Configure via Rule/RuleFunc/Policy before sharing; Sanitize and
-// AppendSanitize are then safe for concurrent use. Serializer is stateless
-// and inherits the same contract.
+// Package sanitizer rewrites strings by composable rules of filter flags and
+// transforms, and serializes values for the txt, json and raw formats.
+// Configure a Sanitizer with Rule, RuleFunc or Policy before sharing it; it is
+// then immutable, and it and its Serializers are safe for concurrent use.
 package sanitizer
 
 import (

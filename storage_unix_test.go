@@ -43,9 +43,30 @@ func TestReopenRefusesNonRegularPath(t *testing.T) {
 				equal(t, len(data), 0, "bytes written through the symlink")
 			}
 			equal(t, l.state.TotalReopens.Load(), uint64(0), "reopens")
-			if d := diags(); len(d) != 1 || !strings.Contains(d[0], "not reopened") {
+			if d := diags(); len(d) != 1 || !strings.Contains(d[0], "not reopened") || strings.Contains(d[0], ": log: ") {
 				t.Errorf("diagnostics %q", d)
 			}
+		})
+	}
+}
+
+// The first open neither blocks on a FIFO planted at the log path nor takes
+// one that opens
+func TestApplyConfigRefusesFIFO(t *testing.T) {
+	for name, reader := range map[string]bool{"fifo": false, "fifo with a reader": true} {
+		t.Run(name, func(t *testing.T) {
+			c := DefaultConfig()
+			c.EnableConsole = false
+			c.EnableFile = true
+			c.Directory = t.TempDir()
+			path := filepath.Join(c.Directory, "log.log")
+			mustNoErr(t, syscall.Mkfifo(path, 0644), "mkfifo")
+			if reader {
+				r, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+				mustNoErr(t, err, "reader")
+				t.Cleanup(func() { _ = r.Close() })
+			}
+			errContains(t, NewLogger().ApplyConfig(c), "log file", "ApplyConfig")
 		})
 	}
 }
