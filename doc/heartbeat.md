@@ -1,169 +1,44 @@
 # Heartbeat Monitoring
 
-Guide to using heartbeat messages for operational monitoring and system health tracking.
-
-## Overview
-
-Heartbeats are periodic log messages that provide operational statistics about the logger and system. They bypass normal log level filtering, ensuring visibility even when running at higher log levels.
-
-### Key Features
-
-- **Independent of level filtering**: Heartbeats can still be dropped on queue overflow or output failure
-- **Multi-Level Detail**: Choose from process, disk, or system statistics
-- **Production Monitoring**: Track logger health without debug logs
-- **Metrics Source**: Parse heartbeats for monitoring dashboards
-
-## Heartbeat Levels
-
-### Level 0: Disabled (Default)
-
-No heartbeat messages are generated.
+Heartbeats are records of the logger's own statistics, emitted at start and every `heartbeat_interval_s`. They bypass the level threshold, not the queue: a full queue or a failed write drops them like any record, and counts them.
 
 ```go
 logger.ApplyConfigString(
-    "heartbeat_level=0",  // No heartbeats
+	"heartbeat_level=2",        // 1 PROC, 2 adds DISK, 3 adds SYS
+	"heartbeat_interval_s=300",
 )
 ```
 
-### Level 1: Process Statistics (PROC)
+Both keys restart the processor. A sensible start is level 1 or 2 every 300 to 600 s in production, level 3 every 30 to 60 s while investigating.
 
-Basic logger operation metrics:
+## Records
 
-```go
-logger.ApplyConfigString(
-    "heartbeat_level=1",
-    "heartbeat_interval_s=300",  // Every 5 minutes
-)
+Heartbeat fields are keyed (`FlagKV`); txt and json always show their timestamp and level. Sizes are in decimal MB, as the configuration's KB are; fractional values are strings with two decimals.
+
 ```
-
-**Output:**
+2026-11-29T04:11:16.946660934Z PROC type=proc sequence=1 uptime_hours=0.00 processed_logs=0 total_dropped_logs=0
+2026-11-29T04:11:16.946700143Z DISK type=disk sequence=1 rotated_files=0 deleted_files=0 reopened_files=0 total_log_size_mb=0.00 log_file_count=1 current_file_size_mb=0.00 disk_status_ok=true disk_free_mb=60642.25
+2026-11-29T04:11:16.947024794Z SYS type=sys sequence=1 alloc_mb=0.36 sys_mb=12.28 num_gc=0 num_goroutine=3
 ```
-2024-01-15T10:30:00Z PROC type=proc sequence=1 uptime_hours="24.50" processed_logs=1847293 total_dropped_logs=0
-```
-
-**Fields:**
-- `sequence`: Incrementing counter
-- `uptime_hours`: Logger uptime
-- `processed_logs`: Application records processed successfully, excluding heartbeats
-- `total_dropped_logs`: Cumulative queue and output-processing drops, including heartbeats
-- `dropped_since_last`: Interval drops, emitted only when non-zero; reset at each PROC heartbeat attempt
-
-### Level 2: Process + Disk Statistics (DISK)
-
-Includes file and disk usage information:
-
-```go
-logger.ApplyConfigString(
-    "heartbeat_level=2",
-    "heartbeat_interval_s=300",
-)
-```
-
-**Additional Output:**
-```
-2024-01-15T10:30:00Z DISK type=disk sequence=1 rotated_files=12 deleted_files=5 reopened_files=1 total_log_size_mb="487.32" log_file_count=8 current_file_size_mb="23.45" disk_status_ok=true disk_free_mb="5234.67"
-```
-
-**Additional Fields:**
-- `rotated_files`: Total file rotations
-- `deleted_files`: Files removed by cleanup
-- `reopened_files`: Log paths opened again after an external rename or removal
-- `total_log_size_mb`: Size of all log files
-- `log_file_count`: Number of log files
-- `current_file_size_mb`: Active file size
-- `disk_status_ok`: Disk health status
-- `disk_free_mb`: Available disk space
-
-### Level 3: Process + Disk + System Statistics (SYS)
-
-Includes runtime and memory metrics:
-
-```go
-logger.ApplyConfigString(
-    "heartbeat_level=3",
-    "heartbeat_interval_s=60",  // Every minute for detailed monitoring
-)
-```
-
-**Additional Output:**
-```
-2024-01-15T10:30:00Z SYS type=sys sequence=1 alloc_mb="45.23" sys_mb="128.45" num_gc=1523 num_goroutine=42
-```
-
-**Additional Fields:**
-- `alloc_mb`: Allocated memory
-- `sys_mb`: System memory reserved
-- `num_gc`: Garbage collection runs
-- `num_goroutine`: Active goroutines
-
-## Configuration
-
-### Basic Configuration
-
-```go
-logger.ApplyConfigString(
-    "heartbeat_level=2",         // Process + Disk stats
-    "heartbeat_interval_s=300",  // Every 5 minutes
-)
-```
-
-### Interval Recommendations
-
-| Environment | Level | Interval | Rationale |
-|-------------|-------|----------|-----------|
-| Development | 3 | 30s | Detailed debugging info |
-| Staging | 2 | 300s | Balance detail vs noise |
-| Production | 1-2 | 300-600s | Minimize overhead |
-| High-Load | 1 | 600s | Reduce I/O impact |
-
-### Dynamic Adjustment
-
-```go
-// Start with basic monitoring
-logger.ApplyConfigString(
-    "heartbeat_level=1",
-    "heartbeat_interval_s=600",
-)
-
-// During incident, increase detail
-logger.ApplyConfigString(
-    "heartbeat_level=3",
-    "heartbeat_interval_s=60",
-)
-
-// After resolution, reduce back
-logger.ApplyConfigString(
-    "heartbeat_level=1",
-    "heartbeat_interval_s=600",
-)
-```
-
-## Heartbeat Messages
-
-### JSON Format Example
-
-With `format=json`, heartbeats are structured for easy parsing:
 
 ```json
-{
-  "time": "2024-01-15T10:30:00.123456789Z",
-  "level": "PROC",
-  "fields": {
-    "type": "proc",
-    "sequence": 42,
-    "uptime_hours": "24.50",
-    "processed_logs": 1847293,
-    "total_dropped_logs": 0
-  }
-}
+{"time":"2026-11-29T04:20:08.375625623Z","level":"PROC","fields":{"type":"proc","sequence":1,"uptime_hours":"0.00","processed_logs":0,"total_dropped_logs":0}}
 ```
 
-### Text Format Example
+- PROC, level 1
+  - `sequence`: heartbeat count, shared by the DISK and SYS records of the same beat
+  - `uptime_hours`: since the logger was made
+  - `processed_logs`: application records written, heartbeats excluded
+  - `total_dropped_logs`: records lost to a full queue, a stop under way or an output failure, heartbeats included; `Dropped()` reads it too
+  - `dropped_since_last`: drops since the previous PROC attempt, present when nonzero
+- DISK, level 2
+  - `rotated_files`, `deleted_files`, `reopened_files`: rotations, cleanup and retention deletions, and paths reopened after an external rename or removal
+  - `total_log_size_mb`, `log_file_count`: the files cleanup selects, the active one included; -1 when the directory cannot be read
+  - `current_file_size_mb`: the active file
+  - `disk_status_ok`: false while the size or free-space limits are not met
+  - `disk_free_mb`: free space on the volume, absent where it cannot be read
+- SYS, level 3
+  - `alloc_mb`, `sys_mb`: heap allocated and memory obtained from the OS
+  - `num_gc`, `num_goroutine`: completed GC cycles and live goroutines
 
-With `format=txt`, heartbeats are human-readable:
-
-```
-2024-01-15T10:30:00.123456789Z PROC type=proc sequence=42 uptime_hours="24.50" processed_logs=1847293 total_dropped_logs=0
-```
-
-PROC uptime and totals span the lifetime of the Logger instance, including stop/start cycles. DISK fields ending in `_mb` retain historical binary MiB units (1,048,576 bytes); SYS memory fields use decimal MB. Configuration size limits use decimal KB.
+PROC counters span the Logger instance, across stop and start.
