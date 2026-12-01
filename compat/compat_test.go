@@ -498,3 +498,26 @@ func TestFiberAdapterWriter(t *testing.T) {
 	eq(t, level, "INFO", "level")
 	checkFields(t, fields, []any{"msg", "writer output", "source", "fiber"}, "Write")
 }
+
+// TestFiberLogger verifies the AllLogger methods act on the adapter's logger:
+// WithContext logs through it and Fiber's levels map onto its thresholds.
+func TestFiberLogger(t *testing.T) {
+	builder, logger, tmpDir := newTestBuilder(t)
+
+	adapter, err := builder.BuildFiber()
+	mustNoErr(t, err, "BuildFiber")
+	// int and an Info interface stand in for Fiber's log.Level and log.CommonLogger
+	fl := FiberLogger[int, any, interface{ Info(...any) }]{FiberAdapter: adapter}
+
+	fl.WithContext(nil).Info("context ", "ignored")
+	mustNoErr(t, logger.Flush(time.Second), "Flush")
+	level, fields := recordOf(t, readLogLines(t, tmpDir, 1)[0])
+	eq(t, level, "INFO", "level")
+	checkFields(t, fields, []any{"msg", "context ignored", "source", "fiber"}, "WithContext")
+
+	// Fiber numbers its levels from Trace, 0, to Panic, 6
+	fl.SetLevel(3)
+	eq(t, logger.GetConfig().Level, log.LevelWarn, "Fiber Warn")
+	fl.SetLevel(6)
+	eq(t, logger.GetConfig().Level, log.LevelError, "Fiber Panic")
+}
