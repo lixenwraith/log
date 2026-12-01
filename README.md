@@ -13,7 +13,7 @@ A buffered, rotating file logger for Go with disk management, operational heartb
 - **Follows external edits**: a log file replaced, moved or truncated under the logger is picked up
 - **Heartbeats** with logger, disk and runtime statistics
 - **Hot reconfiguration**, draining accepted records before a restart
-- **Adapters** for gnet v2, fasthttp and Fiber v2
+- **Adapters** for gnet v2, fasthttp, Fiber v2 and v3
 
 ## Quick Start
 
