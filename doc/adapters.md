@@ -1,6 +1,6 @@
 # Compatibility Adapters
 
-The `compat` package adapts a Logger to gnet v2, fasthttp and Fiber v2. It imports none of them; the application supplies the framework.
+The `compat` package adapts a Logger to gnet v2, fasthttp, Fiber v2 and v3. It imports none of them; the application supplies the framework.
 
 ## Shared Logger
 
@@ -74,15 +74,16 @@ adapter := compat.NewFastHTTPAdapter(logger,
 
 ## Fiber
 
-`FiberAdapter` implements Fiber's plain (`Info`), printf (`Infof`) and key/value (`Infow`) methods for every level, and `io.Writer`. Trace methods log at `LevelTrace`.
+`FiberAdapter` implements Fiber's plain (`Info`), printf (`Infof`) and key/value (`Infow`) methods for every level, and `io.Writer` for the logger middleware's `Stream` (`Output` in v2). Trace methods log at `LevelTrace`.
+
+`FiberLogger` adds the rest of Fiber's `AllLogger`, which `log.SetLogger` takes. This module imports no Fiber, so its type parameters name Fiber's types: the level, the `WithContext` parameter (`context.Context` in v2) and `CommonLogger`.
 
 ```go
-app.Use(func(c *fiber.Ctx) error {
-	err := c.Next()
-	fiberAdapter.Infow("request", "method", c.Method(), "path", c.Path(), "status", c.Response().StatusCode())
-	return err
-})
+// fiberlog "github.com/gofiber/fiber/v3/log"
+fiberlog.SetLogger(compat.FiberLogger[fiberlog.Level, any, fiberlog.CommonLogger]{FiberAdapter: fiberAdapter})
 ```
+
+`SetLevel` and `SetOutput` act on the shared Logger: its level, with Fatal and Panic at Error, and its console writer. `WithContext` ignores the context.
 
 ## Fatal and Panic
 
