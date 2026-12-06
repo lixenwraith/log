@@ -1,6 +1,6 @@
 # Compatibility Adapters
 
-The `compat` package adapts a Logger to gnet v2, fasthttp, Fiber v2 and v3. It imports none of them; the application supplies the framework.
+The `compat` package adapts a Logger to log/slog, gnet v2, fasthttp, Fiber v2 and v3. It imports no framework; the application supplies it.
 
 ## Shared Logger
 
@@ -28,7 +28,19 @@ fiberAdapter, err := builder.BuildFiber()
 
 `compat.NewBuilder().WithConfig(cfg)` instead creates and configures a logger at the first build; get it with `GetLogger()` and `Start` it. `WithLogger` takes precedence over `WithConfig`. Builders and options are for one goroutine; finished adapters may be shared.
 
-Adapter records carry `"msg", <message>, "source", <framework>` as positional arguments, a `fields` array in JSON; use the logger's `LogContext` with `FlagKV`, or `LogStructured`, for a keyed object.
+Framework adapter records carry `"msg", <message>, "source", <framework>` as positional arguments, a `fields` array in JSON; use the logger's `LogContext` with `FlagKV`, or `LogStructured`, for a keyed object.
+
+## slog
+
+`SlogHandler` is a `log/slog` handler. Its records are keyed, a group's attributes under dotted keys:
+
+```go
+slog.SetDefault(slog.New(compat.NewSlogHandler(logger)))
+slog.Info("request", "status", 200, slog.Group("peer", "addr", "192.0.2.10"))
+// JSON fields: {"msg":"request","status":200,"peer.addr":"192.0.2.10"}
+```
+
+slog's levels are the Logger's up to Error; a higher slog level logs as Error, not as the heartbeat level of its number. The Logger stamps its own time, and omits it from a record whose time is zero.
 
 ## gnet
 

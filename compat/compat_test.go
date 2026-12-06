@@ -1,11 +1,14 @@
 package compat
 
 import (
+	"context"
 	"encoding/json"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/slogtest"
 	"time"
 
 	"github.com/lixenwraith/log"
@@ -520,4 +523,78 @@ func TestFiberLogger(t *testing.T) {
 	eq(t, logger.GetConfig().Level, log.LevelWarn, "Fiber Warn")
 	fl.SetLevel(6)
 	eq(t, logger.GetConfig().Level, log.LevelError, "Fiber Panic")
+}
+
+// slogRecord parses a keyed json record into slog's terms: its time and level,
+// and its fields with dotted keys as nested groups.
+func slogRecord(tb testing.TB, line string) map[string]any {
+	tb.Helper()
+	var entry struct {
+		Time   *string        `json:"time"`
+		Level  string         `json:"level"`
+		Fields map[string]any `json:"fields"`
+	}
+	if err := json.Unmarshal([]byte(line), &entry); err != nil {
+		tb.Fatalf("parse keyed log line %q: %v", line, err)
+	}
+	record := map[string]any{slog.LevelKey: entry.Level}
+	if entry.Time != nil {
+		record[slog.TimeKey] = *entry.Time
+	}
+	for key, value := range entry.Fields {
+		path := strings.Split(key, ".")
+		node := record
+		for _, group := range path[:len(path)-1] {
+			child, ok := node[group].(map[string]any)
+			if !ok {
+				child = map[string]any{}
+				node[group] = child
+			}
+			node = child
+		}
+		node[path[len(path)-1]] = value
+	}
+	return record
+}
+
+// TestSlogHandler checks SlogHandler against slog's rules for handlers.
+func TestSlogHandler(t *testing.T) {
+	var logger *log.Logger
+	var dir string
+	slogtest.Run(t, func(t *testing.T) slog.Handler {
+		_, logger, dir = newTestBuilder(t)
+		return NewSlogHandler(logger)
+	}, func(t *testing.T) map[string]any {
+		mustNoErr(t, logger.Flush(time.Second), "Flush")
+		return slogRecord(t, readLogLines(t, dir, 1)[0])
+	})
+}
+
+// TestSlogLevelAboveError verifies a slog level above Error logs as Error, not
+// as the heartbeat level that shares its number.
+func TestSlogLevelAboveError(t *testing.T) {
+	_, logger, tmpDir := newTestBuilder(t)
+
+	slog.New(NewSlogHandler(logger)).Log(context.Background(), slog.LevelError+4, "past error")
+	mustNoErr(t, logger.Flush(time.Second), "Flush")
+
+	level, _ := slogRecord(t, readLogLines(t, tmpDir, 1)[0])[slog.LevelKey].(string)
+	eq(t, level, "ERROR", "level")
+}
+
+// TestSlogSiblingsKeepTheirAttrs verifies two handlers made from one parent do
+// not share its attributes' spare capacity.
+func TestSlogSiblingsKeepTheirAttrs(t *testing.T) {
+	_, logger, tmpDir := newTestBuilder(t)
+
+	// three attributes leave the parent's slice at length 6, capacity 8
+	parent := NewSlogHandler(logger).WithAttrs([]slog.Attr{
+		slog.String("a", "1"), slog.String("b", "2"), slog.String("c", "3")})
+	left := parent.WithAttrs([]slog.Attr{slog.String("side", "left")})
+	_ = parent.WithAttrs([]slog.Attr{slog.String("side", "right")})
+
+	slog.New(left).Info("sibling")
+	mustNoErr(t, logger.Flush(time.Second), "Flush")
+	side, _ := slogRecord(t, readLogLines(t, tmpDir, 1)[0])["side"].(string)
+	eq(t, side, "left", "side")
 }

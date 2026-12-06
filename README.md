@@ -13,7 +13,7 @@ A buffered, rotating file logger for Go with disk management, operational heartb
 - **Follows external edits**: a log file replaced, moved or truncated under the logger is picked up
 - **Heartbeats** with logger, disk and runtime statistics
 - **Hot reconfiguration**, draining accepted records before a restart
-- **Adapters** for gnet v2, fasthttp, Fiber v2 and v3
+- **Adapters** for log/slog, gnet v2, fasthttp, Fiber v2 and v3
 
 ## Quick Start
 
@@ -58,7 +58,7 @@ go get github.com/lixenwraith/log
 - **[Formatting & Sanitization](doc/formatting.md)** - Standalone formatter and sanitizer packages
 - **[Disk Management](doc/storage.md)** - Rotation, external edits, cleanup and retention
 - **[Heartbeat Monitoring](doc/heartbeat.md)** - Operational statistics
-- **[Compatibility Adapters](doc/adapters.md)** - Framework integrations
+- **[Compatibility Adapters](doc/adapters.md)** - slog and framework integrations
 - **[Testing and Performance](doc/testing.md)** - Race, stress, fuzz and benchmark commands
 
 ## Architecture Overview
