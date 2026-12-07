@@ -33,6 +33,7 @@ type Formatter struct {
 	sanitizer       *sanitizer.Sanitizer
 	format          string
 	timestampFormat string
+	timestampUTC    bool
 	showTimestamp   bool
 	showLevel       bool
 	ctxKeys         ContextKeys
@@ -121,6 +122,13 @@ func (f *Formatter) TimestampFormat(format string) *Formatter {
 	return f
 }
 
+// TimestampUTC sets whether the timestamp is written in UTC rather than in the
+// zone its time carries
+func (f *Formatter) TimestampUTC(utc bool) *Formatter {
+	f.timestampUTC = utc
+	return f
+}
+
 // ShowLevel sets whether the level shows when no flag decides it
 func (f *Formatter) ShowLevel(show bool) *Formatter {
 	f.showLevel = show
@@ -206,6 +214,9 @@ func (f *Formatter) AppendFormatWithOptionsCtx(dst []byte, format string, ctx Co
 	}
 	if flags&FlagNoLevel != 0 {
 		flags &^= FlagShowLevel
+	}
+	if f.timestampUTC {
+		timestamp = timestamp.UTC()
 	}
 	format = normalizeFormat(format)
 	serializer := f.serializerFor(format)

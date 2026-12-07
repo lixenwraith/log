@@ -4,6 +4,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/lixenwraith/log/formatter"
 )
 
 // Tests the integration between the log package and the formatter/sanitizer packages.
@@ -186,4 +188,19 @@ func TestPolicyRawPassthrough(t *testing.T) {
 	})
 
 	equal(t, readLog(t, tmpDir), "esc\x1b[31mred\n", "PolicyRaw must not transform input")
+}
+
+// TestTimestampUTC verifies timestamp_utc writes a record's time in UTC, and
+// that without it the time keeps its zone.
+func TestTimestampUTC(t *testing.T) {
+	l, _ := newTestLogger(t)
+	at := time.Date(2026, 1, 2, 3, 4, 5, 0, time.FixedZone("UTC+1", 3600))
+	stamp := func() string {
+		f := l.formatter.Load().(*formatter.Formatter)
+		return string(f.AppendFormatWithOptions(nil, "txt", FlagDefault, at, LevelInfo, "", []any{"m"}))
+	}
+
+	contains(t, stamp(), "2026-01-02T03:04:05+01:00", "zone kept")
+	noErr(t, l.ApplyConfigString("timestamp_utc=true"), "timestamp_utc")
+	contains(t, stamp(), "2026-01-02T02:04:05Z", "UTC")
 }

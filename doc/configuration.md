@@ -39,6 +39,7 @@ Each entry is `key` (type, default).
   - `sanitization` (string, `"raw"`): content policy `raw`, `txt`, `json`, or `shell`, see [formatting](formatting.md)
   - `show_timestamp`, `show_level` (bool, `true`): default display of the timestamp and level
   - `timestamp_format` (string, `time.RFC3339Nano`): Go time layout
+  - `timestamp_utc` (bool, `false`): write the timestamp in UTC rather than the host's zone
   - `trace_depth` (int64, `0`): call frames traced by the plain logging methods, 0 to 10
 - File
   - `name` (string, `"log"`), `extension` (string, `"log"`), `directory` (string, `"./log"`): restart

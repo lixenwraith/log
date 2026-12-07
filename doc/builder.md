@@ -6,7 +6,7 @@
 
 Each setter sets the [configuration key](configuration.md) of the same name in snake case: `MaxSizeKB` sets `max_size_kb`. `LevelString` takes a level name for `level`, and the MB setters convert to the KB keys.
 
-- Records: `Level(int64)`, `LevelString(string)`, `Format(string)`, `Sanitization(sanitizer.PolicyPreset)`, `ShowTimestamp(bool)`, `ShowLevel(bool)`, `TimestampFormat(string)`, `TraceDepth(int64)`
+- Records: `Level(int64)`, `LevelString(string)`, `Format(string)`, `Sanitization(sanitizer.PolicyPreset)`, `ShowTimestamp(bool)`, `ShowLevel(bool)`, `TimestampFormat(string)`, `TimestampUTC(bool)`, `TraceDepth(int64)`
 - Output: `EnableConsole(bool)`, `ConsoleTarget(string)`, `EnableFile(bool)`, `InternalErrorsToStderr(bool)`
 - File: `Name(string)`, `Directory(string)`, `Extension(string)`, `CleanupOwnFiles(bool)`, `FollowSymlinks(bool)`, `FileMode(int64)`, `RetentionPeriodHrs(float64)`, `RetentionCheckMins(float64)`
 - Sizes, in KB or in MB: `MaxSizeKB`/`MaxSizeMB`, `MaxTotalSizeKB`/`MaxTotalSizeMB`, `MinDiskFreeKB`/`MinDiskFreeMB`, all `int64`

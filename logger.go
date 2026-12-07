@@ -468,6 +468,7 @@ func (l *Logger) rebuildFormatter(cfg *Config) {
 	f := formatter.New(sanitizer.New().Policy(cfg.Sanitization)).
 		Type(cfg.Format).
 		TimestampFormat(cfg.TimestampFormat).
+		TimestampUTC(cfg.TimestampUTC).
 		ShowLevel(cfg.ShowLevel).
 		ShowTimestamp(cfg.ShowTimestamp)
 	if k := l.ctxKeys.Load(); k != nil {
