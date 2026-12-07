@@ -46,13 +46,12 @@ func parseFormat(format string, args []any) []any {
 	return fields
 }
 
-// StructuredGnetAdapter provides enhanced structured logging for gnet
+// StructuredGnetAdapter is a GnetAdapter that logs key=%v expressions as fields
 type StructuredGnetAdapter struct {
 	*GnetAdapter
 	extractFields bool
 }
 
-// NewStructuredGnetAdapter creates a gnet adapter with structured field extraction
 func NewStructuredGnetAdapter(logger *log.Logger, opts ...GnetOption) *StructuredGnetAdapter {
 	return &StructuredGnetAdapter{
 		GnetAdapter:   NewGnetAdapter(logger, opts...),
@@ -60,53 +59,49 @@ func NewStructuredGnetAdapter(logger *log.Logger, opts ...GnetOption) *Structure
 	}
 }
 
-// Debugf logs with structured field extraction
 func (a *StructuredGnetAdapter) Debugf(format string, args ...any) {
 	if !a.logger.Enabled(log.LevelDebug) {
 		return
 	}
 	if a.extractFields {
 		fields := parseFormat(format, args)
-		a.logger.Debug(append(fields, "source", "gnet")...)
+		a.logger.LogKV(log.LevelDebug, append(fields, "source", "gnet")...)
 	} else {
 		a.GnetAdapter.Debugf(format, args...)
 	}
 }
 
-// Infof logs with structured field extraction
 func (a *StructuredGnetAdapter) Infof(format string, args ...any) {
 	if !a.logger.Enabled(log.LevelInfo) {
 		return
 	}
 	if a.extractFields {
 		fields := parseFormat(format, args)
-		a.logger.Info(append(fields, "source", "gnet")...)
+		a.logger.LogKV(log.LevelInfo, append(fields, "source", "gnet")...)
 	} else {
 		a.GnetAdapter.Infof(format, args...)
 	}
 }
 
-// Warnf logs with structured field extraction
 func (a *StructuredGnetAdapter) Warnf(format string, args ...any) {
 	if !a.logger.Enabled(log.LevelWarn) {
 		return
 	}
 	if a.extractFields {
 		fields := parseFormat(format, args)
-		a.logger.Warn(append(fields, "source", "gnet")...)
+		a.logger.LogKV(log.LevelWarn, append(fields, "source", "gnet")...)
 	} else {
 		a.GnetAdapter.Warnf(format, args...)
 	}
 }
 
-// Errorf logs with structured field extraction
 func (a *StructuredGnetAdapter) Errorf(format string, args ...any) {
 	if !a.logger.Enabled(log.LevelError) {
 		return
 	}
 	if a.extractFields {
 		fields := parseFormat(format, args)
-		a.logger.Error(append(fields, "source", "gnet")...)
+		a.logger.LogKV(log.LevelError, append(fields, "source", "gnet")...)
 	} else {
 		a.GnetAdapter.Errorf(format, args...)
 	}

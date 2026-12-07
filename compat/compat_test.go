@@ -1,6 +1,7 @@
 package compat
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"log/slog"
@@ -80,19 +81,34 @@ func readLogLines(tb testing.TB, dir string, want int) []string {
 	}
 }
 
-// recordOf parses one json record into its level and flat fields array.
+// recordOf parses one keyed json record into its level and its fields, each
+// key followed by its value in the record's order.
 func recordOf(tb testing.TB, line string) (string, []any) {
 	tb.Helper()
-	var entry map[string]any
+	var entry struct {
+		Level  string          `json:"level"`
+		Fields json.RawMessage `json:"fields"`
+	}
 	if err := json.Unmarshal([]byte(line), &entry); err != nil {
 		tb.Fatalf("parse log line %q: %v", line, err)
 	}
-	level, _ := entry["level"].(string)
-	fields, ok := entry["fields"].([]any)
-	if !ok {
-		tb.Fatalf("record has no fields array: %s", line)
+	dec := json.NewDecoder(bytes.NewReader(entry.Fields))
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
+		tb.Fatalf("record has no fields object: %s", line)
 	}
-	return level, fields
+	var fields []any
+	for dec.More() {
+		key, err := dec.Token()
+		var value any
+		if err == nil {
+			err = dec.Decode(&value)
+		}
+		if err != nil {
+			tb.Fatalf("parse fields of %q: %v", line, err)
+		}
+		fields = append(fields, key, value)
+	}
+	return entry.Level, fields
 }
 
 // checkFields compares the leading elements of a fields array.
