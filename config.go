@@ -28,6 +28,7 @@ type Config struct {
 	ShowTimestamp   bool                   `toml:"show_timestamp"`   // Add timestamp to log records
 	ShowLevel       bool                   `toml:"show_level"`       // Add level to log record
 	TimestampFormat string                 `toml:"timestamp_format"` // Time format for log timestamps
+	TimestampUTC    bool                   `toml:"timestamp_utc"`    // Write timestamps in UTC
 	Sanitization    sanitizer.PolicyPreset `toml:"sanitization"`     // "raw", "json", "txt", "shell"
 
 	// Buffer and size limits
@@ -82,6 +83,7 @@ var defaultConfig = Config{
 	ShowTimestamp:   true,
 	ShowLevel:       true,
 	TimestampFormat: time.RFC3339Nano,
+	TimestampUTC:    false,
 	Sanitization:    PolicyRaw,
 
 	// Buffer and size limits
@@ -285,6 +287,12 @@ func applyConfigField(cfg *Config, key, value string) error {
 		cfg.ShowLevel = boolVal
 	case "timestamp_format":
 		cfg.TimestampFormat = value
+	case "timestamp_utc":
+		boolVal, err := strconv.ParseBool(value)
+		if err != nil {
+			return fmtErrorf("invalid boolean value for timestamp_utc '%s': %w", value, err)
+		}
+		cfg.TimestampUTC = boolVal
 	case "sanitization":
 		cfg.Sanitization = sanitizer.PolicyPreset(value)
 

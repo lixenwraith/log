@@ -152,6 +152,12 @@ func (b *Builder) TimestampFormat(format string) *Builder {
 	return b
 }
 
+// TimestampUTC sets whether timestamps are written in UTC
+func (b *Builder) TimestampUTC(utc bool) *Builder {
+	b.cfg.TimestampUTC = utc
+	return b
+}
+
 // MaxTotalSizeKB sets the maximum total size of all log files in KB
 func (b *Builder) MaxTotalSizeKB(size int64) *Builder {
 	b.cfg.MaxTotalSizeKB = size
