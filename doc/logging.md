@@ -4,7 +4,7 @@
 
 Levels are numbers; a record is emitted at or above the configured `level`.
 
-- `LevelTrace` -8: detail below debugging, logged with `LogContext`
+- `LevelTrace` -8: detail below debugging, logged with `LogKV` or `LogContext`
 - `LevelDebug` -4: debugging detail
 - `LevelInfo` 0: normal operation, the default threshold
 - `LevelWarn` 4: unexpected but handled conditions
@@ -17,11 +17,11 @@ logger.SetLevel(log.LevelWarn)          // at once, without a restart
 
 ## Fields
 
-The plain methods keep arguments positional. For named fields, declare key/value arguments with `FlagKV`, or pass a map to `LogStructured`:
+The plain methods keep arguments positional. For named fields, log alternating keys and values with `LogKV`, or pass a map to `LogStructured`:
 
 ```go
 logger.Info("User login", "user_id", 42, "ip", "192.0.2.10")
-logger.LogContext(log.Context{}, logger.Flags()|log.FlagKV, log.LevelInfo, 0, "msg", "User login", "user_id", 42)
+logger.LogKV(log.LevelInfo, "msg", "User login", "user_id", 42)
 logger.LogStructured(log.LevelInfo, "API request", map[string]any{"method": "POST", "duration_ms": 12})
 ```
 
@@ -31,7 +31,7 @@ logger.LogStructured(log.LevelInfo, "API request", map[string]any{"method": "POS
 {"time":"2026-11-29T04:20:08.375643835Z","level":"INFO","message":"API request","fields":{"duration_ms":12,"method":"POST"}}
 ```
 
-`FlagKV` falls back to positional output when the arguments are not alternating string keys and values. Errors, Stringers and `time.Time` values are written as text, integers of every width, `int32` and runes included, as numbers.
+`LogKV`, as `FlagKV` with `LogContext`, falls back to positional output when the arguments are not alternating string keys and values. Errors, Stringers and `time.Time` values are written as text, integers of every width, `int32` and runes included, as numbers.
 
 ## Context
 

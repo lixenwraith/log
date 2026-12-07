@@ -15,7 +15,7 @@ The timeouts of `Stop` and `Shutdown` default to twice `flush_interval_ms` and b
 
 ## Logging
 
-Arguments are kept as positional values, a JSON array in JSON format; see the [logging guide](logging.md) for keyed fields and output. The trace level has no method of its own: log at `LevelTrace` with `LogContext`. The timestamps, levels and traces below are those of txt and json; the raw format writes the arguments alone.
+Arguments are kept as positional values, a JSON array in JSON format, except by `LogKV`; see the [logging guide](logging.md) for keyed fields and output. The trace level has no method of its own: log at `LevelTrace` with `LogKV` or `LogContext`. The timestamps, levels and traces below are those of txt and json; the raw format writes the arguments alone.
 
 - `Debug`, `Info`, `Warn`, `Error(args ...any)`: a record at that level, traced `trace_depth` frames
 - `DebugTrace`, `InfoTrace`, `WarnTrace`, `ErrorTrace(depth int, args ...any)`: traced `depth` frames, 0 to 10, from the caller
@@ -23,6 +23,7 @@ Arguments are kept as positional values, a JSON array in JSON format; see the [l
 - `LogTrace(depth int, args ...any)`: `Log` with a trace
 - `Message(args ...any)`: neither timestamp nor level, in the configured format and sanitization
 - `LogStructured(level int64, message string, fields map[string]any)`: in JSON, `"message"` and the marshaled `"fields"` object
+- `LogKV(level int64, args ...any)`: alternating keys and values, a JSON object, traced `trace_depth` frames
 - `Write(args ...any)`: the arguments space-separated, bypassing format and sanitization, without a newline
 - `LogContext(ctx Context, flags, level, depth int64, args ...any)`: explicit context, flags, level and depth
 

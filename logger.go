@@ -590,6 +590,13 @@ func (l *Logger) LogStructured(level int64, message string, fields map[string]an
 	}
 }
 
+// LogKV logs args, alternating keys and values, as a keyed record
+func (l *Logger) LogKV(level int64, args ...any) {
+	if l.Enabled(level) {
+		l.emit(Context{}, l.getFlags()|FlagKV, level, l.state.TraceDepth.Load(), args)
+	}
+}
+
 // Write outputs raw, unformatted data ignoring configured format and sanitization
 func (l *Logger) Write(args ...any) {
 	if l.Enabled(LevelInfo) {

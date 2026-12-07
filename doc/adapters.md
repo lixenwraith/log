@@ -28,11 +28,11 @@ fiberAdapter, err := builder.BuildFiber()
 
 `compat.NewBuilder().WithConfig(cfg)` instead creates and configures a logger at the first build; get it with `GetLogger()` and `Start` it. `WithLogger` takes precedence over `WithConfig`. Builders and options are for one goroutine; finished adapters may be shared.
 
-Framework adapter records carry `"msg", <message>, "source", <framework>` as positional arguments, a `fields` array in JSON; use the logger's `LogContext` with `FlagKV`, or `LogStructured`, for a keyed object.
+Adapter records are keyed: the message under `msg` and, from a framework adapter, the framework under `source`.
 
 ## slog
 
-`SlogHandler` is a `log/slog` handler. Its records are keyed, a group's attributes under dotted keys:
+`SlogHandler` is a `log/slog` handler; a group's attributes are under dotted keys:
 
 ```go
 slog.SetDefault(slog.New(compat.NewSlogHandler(logger)))
@@ -55,7 +55,7 @@ err := gnet.Run(eventHandler, "tcp://:9000", gnet.WithLogger(gnetAdapter))
 ```go
 adapter := compat.NewStructuredGnetAdapter(logger)
 adapter.Infof("client=%s port=%d", "192.0.2.10", 8080)
-// JSON fields: ["client", "192.0.2.10", "port", 8080, "source", "gnet"]
+// JSON fields: {"client":"192.0.2.10","port":8080,"source":"gnet"}
 ```
 
 A format with other conversions, argument indexes, width or precision, an escaped percent sign, or a different argument count falls back to the whole `fmt.Sprintf` message: extraction never guesses which argument belongs to a key.
