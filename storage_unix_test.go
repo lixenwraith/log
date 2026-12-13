@@ -90,16 +90,16 @@ func TestFileModeSetsCreatedPermissions(t *testing.T) {
 	}
 }
 
-// The first open follows a symlink at the log path by default, and refuses
-// one with follow_symlinks off
-func TestFirstOpenFollowsSymlinkUnlessOff(t *testing.T) {
+// The first open refuses a symlink at the log path by default, and follows
+// one with follow_symlinks on
+func TestFirstOpenRefusesSymlinkUnlessOn(t *testing.T) {
 	for name, follow := range map[string]bool{"follow": true, "refuse": false} {
 		t.Run(name, func(t *testing.T) {
 			c := DefaultConfig()
 			c.EnableConsole = false
 			c.EnableFile = true
 			c.Directory = t.TempDir()
-			c.FollowSymlinks = c.FollowSymlinks && follow
+			c.FollowSymlinks = c.FollowSymlinks || follow
 			target := filepath.Join(t.TempDir(), "target.log")
 			mustNoErr(t, os.Symlink(target, filepath.Join(c.Directory, "log.log")), "symlink")
 			l := NewLogger()

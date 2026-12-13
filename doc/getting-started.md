@@ -8,7 +8,7 @@ Requires Go 1.27.1 or later. The module imports only the standard library.
 go get github.com/lixenwraith/log
 ```
 
-`Config` carries `toml` tags, so a TOML loader such as `github.com/lixenwraith/config` can fill it.
+`Config` carries `toml` tags, so a TOML loader such as `github.com/lixenwraith/config` can fill it; there `level` is a number and `file_mode` an octal integer, `0o640`.
 
 ## Basic Usage
 
@@ -54,6 +54,7 @@ logger, err := log.NewBuilder().
 	Format("json").
 	EnableFile(true).
 	MaxSizeMB(10).
+	MaxTotalSizeMB(100). // a total holds at least one file
 	HeartbeatLevel(1).
 	HeartbeatIntervalS(300).
 	Build()

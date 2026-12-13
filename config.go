@@ -1,7 +1,7 @@
 package log
 
 import (
-	"fmt"
+	"errors"
 	"math"
 	"strconv"
 	"strings"
@@ -20,7 +20,7 @@ type Config struct {
 	// Basic settings
 	Level     int64  `toml:"level"`     // Log records at or above this Level will be logged
 	Name      string `toml:"name"`      // Base name for log files
-	Directory string `toml:"directory"` // Directory for log files
+	Directory string `toml:"directory"` // Directory for log files; applied with file output, made absolute
 	Extension string `toml:"extension"` // Log file extension
 
 	// Formatting
@@ -37,8 +37,10 @@ type Config struct {
 	MaxTotalSizeKB int64 `toml:"max_total_size_kb"` // Max total size of all logs in dir
 	MinDiskFreeKB  int64 `toml:"min_disk_free_kb"`  // Minimum free disk space required
 
-	// Cleanup, retention and size limits see only {name}.{ext} and its archives
-	CleanupOwnFiles bool `toml:"cleanup_own_files"`
+	// Which files cleanup, retention and the size limits manage: "own", "prefix"
+	// (those and the names starting with CleanupPrefix), or "extension"
+	CleanupScope  string `toml:"cleanup_scope"`
+	CleanupPrefix string `toml:"cleanup_prefix"`
 	// The first open follows a symlink at the log path; reopens never do
 	FollowSymlinks bool `toml:"follow_symlinks"`
 	// Octal permissions of created log files; created directories add x to each r
@@ -92,9 +94,9 @@ var defaultConfig = Config{
 	MaxTotalSizeKB: 5000,
 	MinDiskFreeKB:  10000,
 
-	CleanupOwnFiles: false,
-	FollowSymlinks:  true,
-	FileMode:        0o600,
+	CleanupScope:   "own",
+	FollowSymlinks: false,
+	FileMode:       0o600,
 
 	// Timers
 	FlushIntervalMs:    100,
@@ -114,7 +116,7 @@ var defaultConfig = Config{
 	HeartbeatIntervalS: 60,
 
 	// Internal error handling
-	InternalErrorsToStderr: false,
+	InternalErrorsToStderr: true,
 }
 
 // DefaultConfig returns a copy of the default configuration
@@ -129,122 +131,171 @@ func (c *Config) Clone() *Config {
 	return &copiedConfig
 }
 
-// Validate performs validation on the configuration
+// ConfigError is one refused setting: Key is its toml tag, Err what is wrong
+// with it. Validate joins one for every failure.
+type ConfigError struct {
+	Key string
+	Err error
+}
+
+func (e *ConfigError) Error() string { return e.Err.Error() }
+func (e *ConfigError) Unwrap() error { return e.Err }
+
+// Validate checks the configuration without touching the filesystem and
+// returns every failure joined, each a *ConfigError
 func (c *Config) Validate() error {
 	if c == nil {
 		return fmtErrorf("configuration cannot be nil")
 	}
-	// String validations
-	if strings.TrimSpace(c.Name) == "" {
-		return fmtErrorf("log name cannot be empty")
+	var errs []error
+	fail := func(key, format string, args ...any) {
+		errs = append(errs, &ConfigError{Key: key, Err: fmtErrorf(format, args...)})
 	}
 
-	if c.Name == "." || c.Name == ".." || strings.ContainsAny(c.Name, "/\\\x00") || strings.ContainsAny(c.Extension, "/\\\x00") {
-		return fmtErrorf("name and extension must be filename components, without path separators or NUL")
+	const pathChars = "/\\\x00"
+	switch {
+	case strings.TrimSpace(c.Name) == "":
+		fail("name", "log name cannot be empty")
+	case c.Name == "." || c.Name == ".." || strings.ContainsAny(c.Name, pathChars):
+		fail("name", "name must be a filename component, without path separators or NUL")
+	}
+	switch {
+	case strings.ContainsAny(c.Extension, pathChars):
+		fail("extension", "extension must be a filename component, without path separators or NUL")
+	case strings.HasPrefix(c.Extension, "."):
+		fail("extension", "extension should not start with dot: %s", c.Extension)
 	}
 	if c.EnableFile && strings.TrimSpace(c.Directory) == "" {
-		return fmtErrorf("directory cannot be empty when file output is enabled")
+		fail("directory", "directory cannot be empty when file output is enabled")
 	}
 
 	if c.Format != "txt" && c.Format != "json" && c.Format != "raw" {
-		return fmtErrorf("invalid format: '%s' (use txt, json, or raw)", c.Format)
+		fail("format", "invalid format: '%s' (use txt, json, or raw)", c.Format)
 	}
-
 	switch c.Sanitization {
 	case PolicyRaw, PolicyJSON, PolicyTxt, PolicyShell:
-		// valid policy
 	default:
-		return fmtErrorf("invalid sanitization policy: '%s' (use raw, json, txt, or shell)", c.Sanitization)
+		fail("sanitization", "invalid sanitization policy: '%s' (use raw, json, txt, or shell)", c.Sanitization)
 	}
-
-	if c.FileMode&^0o777 != 0 || c.FileMode&0o200 == 0 {
-		return fmtErrorf("file_mode must be permission bits that let the owner write: %#o", c.FileMode)
-	}
-
-	if strings.HasPrefix(c.Extension, ".") {
-		return fmtErrorf("extension should not start with dot: %s", c.Extension)
-	}
-
 	if strings.TrimSpace(c.TimestampFormat) == "" {
-		return fmtErrorf("timestamp_format cannot be empty")
+		fail("timestamp_format", "timestamp_format cannot be empty")
 	}
-
 	if c.ConsoleTarget != "stdout" && c.ConsoleTarget != "stderr" && c.ConsoleTarget != "split" {
-		return fmtErrorf("invalid console_target: '%s' (use stdout, stderr, or split)", c.ConsoleTarget)
+		fail("console_target", "invalid console_target: '%s' (use stdout, stderr, or split)", c.ConsoleTarget)
 	}
-
-	// Numeric validations
-	if c.BufferSize <= 0 {
-		return fmtErrorf("buffer_size must be positive: %d", c.BufferSize)
-	}
-
-	// Bound allocation before make(chan): one million records already reserves
-	// over 100 MiB and is well beyond the default queue capacity.
-	if c.BufferSize > 1<<20 {
-		return fmtErrorf("buffer_size cannot exceed 1048576 records")
-	}
-	if c.MaxSizeKB > math.MaxInt64/sizeMultiplier || c.MaxTotalSizeKB > math.MaxInt64/sizeMultiplier || c.MinDiskFreeKB > math.MaxInt64/sizeMultiplier {
-		return fmtErrorf("size limits overflow byte counts")
-	}
-	if c.MaxSizeKB < 0 || c.MaxTotalSizeKB < 0 || c.MinDiskFreeKB < 0 {
-		return fmtErrorf("size limits cannot be negative")
-	}
-
-	if c.FlushIntervalMs <= 0 || c.DiskCheckIntervalMs <= 0 ||
-		c.MinCheckIntervalMs <= 0 || c.MaxCheckIntervalMs <= 0 {
-		return fmtErrorf("interval settings must be positive")
-	}
-
-	for _, ms := range []int64{c.FlushIntervalMs, c.DiskCheckIntervalMs, c.MinCheckIntervalMs, c.MaxCheckIntervalMs} {
-		if ms > math.MaxInt64/int64(time.Millisecond) {
-			return fmtErrorf("interval overflows time.Duration")
-		}
-	}
-	if c.FlushIntervalMs > math.MaxInt64/(2*int64(time.Millisecond)) {
-		return fmtErrorf("flush interval overflows default stop timeout")
-	}
-	if c.HeartbeatIntervalS > math.MaxInt64/int64(time.Second) {
-		return fmtErrorf("heartbeat interval overflows time.Duration")
-	}
-	for _, setting := range []struct{ value, unit float64 }{
-		{c.RetentionPeriodHrs, float64(time.Hour)},
-		{c.RetentionCheckMins, float64(time.Minute)},
-	} {
-		ns := setting.value * setting.unit
-		if math.IsNaN(ns) || math.IsInf(ns, 0) || ns >= float64(math.MaxInt64) || setting.value > 0 && ns < 1 {
-			return fmtErrorf("retention settings must be finite and representable as time.Duration")
-		}
-	}
-
 	if c.TraceDepth < 0 || c.TraceDepth > 10 {
-		return fmtErrorf("trace_depth must be between 0 and 10: %d", c.TraceDepth)
+		fail("trace_depth", "trace_depth must be between 0 and 10: %d", c.TraceDepth)
 	}
 
-	if c.RetentionPeriodHrs < 0 || c.RetentionCheckMins < 0 {
-		return fmtErrorf("retention settings cannot be negative")
+	// The owner reads and writes, nobody executes, others never write. The
+	// decimal is shown too: 640 read as decimal is 01200, which nobody wrote.
+	switch c.FileMode {
+	case 0o600, 0o640, 0o644, 0o660, 0o664:
+	default:
+		fail("file_mode", "file_mode must be 0600, 0640, 0644, 0660 or 0664, got %#o (decimal %d): "+
+			"it is octal, 0o640 in Go and TOML, file_mode=640 in a key=value override", c.FileMode, c.FileMode)
 	}
 
-	if c.HeartbeatLevel < 0 || c.HeartbeatLevel > 3 {
-		return fmtErrorf("heartbeat_level must be between 0 and 3: %d", c.HeartbeatLevel)
+	if _, ok := cleanupScopes[c.CleanupScope]; !ok {
+		fail("cleanup_scope", "invalid cleanup_scope: '%s' (use own, prefix, or extension)", c.CleanupScope)
+	} else if c.CleanupScope == "extension" && c.Extension == "" {
+		fail("cleanup_scope", "cleanup_scope extension needs an extension: without one it takes every file in the directory")
+	}
+	switch {
+	case strings.ContainsAny(c.CleanupPrefix, pathChars):
+		fail("cleanup_prefix", "cleanup_prefix must be the start of a filename, without path separators or NUL")
+	case c.CleanupScope == "prefix" && strings.TrimSpace(c.CleanupPrefix) == "":
+		fail("cleanup_prefix", "cleanup_prefix cannot be empty with cleanup_scope prefix")
 	}
 
-	// Cross-field validations
-	if c.MinCheckIntervalMs > c.MaxCheckIntervalMs {
-		return fmtErrorf("min_check_interval_ms (%d) cannot be greater than max_check_interval_ms (%d)",
+	// One million records already reserve over 100 MiB before make(chan)
+	if c.BufferSize <= 0 {
+		fail("buffer_size", "buffer_size must be positive: %d", c.BufferSize)
+	} else if c.BufferSize > 1<<20 {
+		fail("buffer_size", "buffer_size cannot exceed 1048576 records")
+	}
+
+	size := func(key string, kb int64) bool {
+		switch {
+		case kb < 0:
+			fail(key, "%s cannot be negative: %d", key, kb)
+		case kb > math.MaxInt64/sizeMultiplier:
+			fail(key, "%s overflows a byte count: %d", key, kb)
+		default:
+			return true
+		}
+		return false
+	}
+	okSize, okTotal := size("max_size_kb", c.MaxSizeKB), size("max_total_size_kb", c.MaxTotalSizeKB)
+	size("min_disk_free_kb", c.MinDiskFreeKB)
+	// A file that passes the total alone is rotated and deleted whole
+	if okSize && okTotal && c.MaxTotalSizeKB > 0 && (c.MaxSizeKB == 0 || c.MaxSizeKB > c.MaxTotalSizeKB) {
+		fail("max_size_kb", "max_size_kb (%d) must be from 1 to max_total_size_kb (%d), or the total 0",
+			c.MaxSizeKB, c.MaxTotalSizeKB)
+	}
+
+	interval := func(key string, ms int64) bool {
+		switch {
+		case ms <= 0:
+			fail(key, "%s must be positive: %d", key, ms)
+		case ms > math.MaxInt64/int64(time.Millisecond):
+			fail(key, "%s overflows time.Duration: %d", key, ms)
+		default:
+			return true
+		}
+		return false
+	}
+	if interval("flush_interval_ms", c.FlushIntervalMs) && c.FlushIntervalMs > math.MaxInt64/(2*int64(time.Millisecond)) {
+		fail("flush_interval_ms", "flush interval overflows default stop timeout")
+	}
+	okDisk := interval("disk_check_interval_ms", c.DiskCheckIntervalMs)
+	okMin := interval("min_check_interval_ms", c.MinCheckIntervalMs)
+	okMax := interval("max_check_interval_ms", c.MaxCheckIntervalMs)
+	switch {
+	case !okMin || !okMax:
+	case c.MinCheckIntervalMs > c.MaxCheckIntervalMs:
+		fail("min_check_interval_ms", "min_check_interval_ms (%d) cannot be greater than max_check_interval_ms (%d)",
 			c.MinCheckIntervalMs, c.MaxCheckIntervalMs)
+	case okDisk && (c.DiskCheckIntervalMs < c.MinCheckIntervalMs || c.DiskCheckIntervalMs > c.MaxCheckIntervalMs):
+		fail("disk_check_interval_ms", "disk_check_interval_ms (%d) must be within min_check_interval_ms (%d) and max_check_interval_ms (%d)",
+			c.DiskCheckIntervalMs, c.MinCheckIntervalMs, c.MaxCheckIntervalMs)
 	}
 
-	if c.HeartbeatLevel > 0 && c.HeartbeatIntervalS <= 0 {
-		return fmtErrorf("heartbeat_interval_s must be positive when heartbeat is enabled: %d",
-			c.HeartbeatIntervalS)
+	retention := func(key string, value, unit float64) bool {
+		ns := value * unit
+		switch {
+		case math.IsNaN(ns) || math.IsInf(ns, 0) || ns >= float64(math.MaxInt64) || value > 0 && ns < 1:
+			fail(key, "%s must be finite and representable as time.Duration: %v", key, value)
+		case value < 0:
+			fail(key, "%s cannot be negative: %v", key, value)
+		default:
+			return true
+		}
+		return false
 	}
-
-	if c.RetentionPeriodHrs > 0 && c.RetentionCheckMins <= 0 {
-		return fmtErrorf("retention_check_mins must be positive when retention is enabled: %v",
+	okPeriod := retention("retention_period_hrs", c.RetentionPeriodHrs, float64(time.Hour))
+	okCheck := retention("retention_check_mins", c.RetentionCheckMins, float64(time.Minute))
+	switch {
+	case !okCheck:
+	// Rounded, so that 1.0/60 is a second; a shorter tick only burns CPU
+	case c.RetentionCheckMins > 0 && math.Round(c.RetentionCheckMins*float64(time.Minute)) < float64(time.Second):
+		fail("retention_check_mins", "retention_check_mins must be at least one second: %v", c.RetentionCheckMins)
+	case okPeriod && c.RetentionPeriodHrs > 0 && c.RetentionCheckMins <= 0:
+		fail("retention_check_mins", "retention_check_mins must be positive when retention is enabled: %v",
 			c.RetentionCheckMins)
 	}
 
-	return nil
+	if c.HeartbeatLevel < 0 || c.HeartbeatLevel > 3 {
+		fail("heartbeat_level", "heartbeat_level must be between 0 and 3: %d", c.HeartbeatLevel)
+	}
+	if c.HeartbeatIntervalS > math.MaxInt64/int64(time.Second) {
+		fail("heartbeat_interval_s", "heartbeat interval overflows time.Duration")
+	} else if c.HeartbeatLevel > 0 && c.HeartbeatIntervalS <= 0 {
+		fail("heartbeat_interval_s", "heartbeat_interval_s must be positive when heartbeat is enabled: %d",
+			c.HeartbeatIntervalS)
+	}
+
+	return errors.Join(errs...)
 }
 
 // applyConfigField applies a single key-value override to a Config
@@ -321,12 +372,10 @@ func applyConfigField(cfg *Config, key, value string) error {
 			return fmtErrorf("invalid integer value for min_disk_free_kb '%s': %w", value, err)
 		}
 		cfg.MinDiskFreeKB = intVal
-	case "cleanup_own_files":
-		boolVal, err := strconv.ParseBool(value)
-		if err != nil {
-			return fmtErrorf("invalid boolean value for cleanup_own_files '%s': %w", value, err)
-		}
-		cfg.CleanupOwnFiles = boolVal
+	case "cleanup_scope":
+		cfg.CleanupScope = value
+	case "cleanup_prefix":
+		cfg.CleanupPrefix = value
 	case "file_mode":
 		mode, err := strconv.ParseInt(strings.TrimPrefix(strings.ToLower(value), "0o"), 8, 64)
 		if err != nil {
@@ -443,27 +492,18 @@ func applyConfigField(cfg *Config, key, value string) error {
 	return nil
 }
 
-// configRequiresRestart checks if config changes require processor restart
+// configRequiresRestart reports whether a change needs a new processor, which
+// makes its queue, file and timers as it starts, and finds the oldest file of
+// the cleanup scope for retention
 func configRequiresRestart(oldCfg, newCfg *Config) bool {
-	// Channel size change requires restart
-	if oldCfg.BufferSize != newCfg.BufferSize {
-		return true
-	}
-
-	// File output changes require restart
-	if oldCfg.EnableFile != newCfg.EnableFile {
-		return true
-	}
-
-	// Directory or file naming changes require restart
-	if oldCfg.Directory != newCfg.Directory ||
+	return oldCfg.BufferSize != newCfg.BufferSize ||
+		oldCfg.EnableFile != newCfg.EnableFile ||
+		oldCfg.Directory != newCfg.Directory ||
 		oldCfg.Name != newCfg.Name ||
-		oldCfg.Extension != newCfg.Extension {
-		return true
-	}
-
-	// Timer changes require restart
-	if oldCfg.FlushIntervalMs != newCfg.FlushIntervalMs ||
+		oldCfg.Extension != newCfg.Extension ||
+		oldCfg.CleanupScope != newCfg.CleanupScope ||
+		oldCfg.CleanupPrefix != newCfg.CleanupPrefix ||
+		oldCfg.FlushIntervalMs != newCfg.FlushIntervalMs ||
 		oldCfg.DiskCheckIntervalMs != newCfg.DiskCheckIntervalMs ||
 		oldCfg.EnableAdaptiveInterval != newCfg.EnableAdaptiveInterval ||
 		oldCfg.MinCheckIntervalMs != newCfg.MinCheckIntervalMs ||
@@ -471,31 +511,5 @@ func configRequiresRestart(oldCfg, newCfg *Config) bool {
 		oldCfg.HeartbeatIntervalS != newCfg.HeartbeatIntervalS ||
 		oldCfg.HeartbeatLevel != newCfg.HeartbeatLevel ||
 		oldCfg.RetentionCheckMins != newCfg.RetentionCheckMins ||
-		oldCfg.RetentionPeriodHrs != newCfg.RetentionPeriodHrs {
-		return true
-	}
-
-	return false
-}
-
-// combineConfigErrors combines multiple configuration errors into a single error.
-func combineConfigErrors(errors []error) error {
-	if len(errors) == 0 {
-		return nil
-	}
-	if len(errors) == 1 {
-		return errors[0]
-	}
-
-	var sb strings.Builder
-	sb.WriteString("log: multiple configuration errors:")
-	for i, err := range errors {
-		errMsg := err.Error()
-		// Remove "log: " prefix from individual errors to avoid duplication
-		if strings.HasPrefix(errMsg, "log: ") {
-			errMsg = errMsg[5:]
-		}
-		sb.WriteString(fmt.Sprintf("\n  %d. %s", i+1, errMsg))
-	}
-	return fmt.Errorf("%s", sb.String())
+		oldCfg.RetentionPeriodHrs != newCfg.RetentionPeriodHrs
 }

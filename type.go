@@ -47,6 +47,8 @@ type fileWatch struct {
 	unsynced  bool        // written since the last successful sync
 	retryAt   time.Time   // record time before which a failed rotation is not tried again
 	failed    string      // that failure as last reported, "" once a rotation succeeds
+	counted   *os.File    // handle records counts for
+	records   uint64      // records written through counted: dropped if it is deleted over the total
 }
 
 // sink holds the console writers in one atomic.Value; warn takes split's

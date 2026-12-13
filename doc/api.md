@@ -4,7 +4,8 @@
 
 - `NewLogger() *Logger`: a logger with `DefaultConfig()`, not yet initialized; nothing is emitted until `ApplyConfig` and `Start` succeed
 - `ApplyConfig(cfg *Config) error`: validate and apply a copy of `cfg`; see [configuration](configuration.md)
-- `ApplyConfigString(overrides ...string) error`: apply `key=value` overrides to the configuration in force; every malformed override is reported together
+- `ApplyConfigString(overrides ...string) error`: apply `key=value` overrides to the configuration in force; every malformed override is reported together, then every validation failure
+- `(*Config).Validate() error`: every failure of a configuration, without touching a file; `ApplyConfig` runs it
 - `GetConfig() *Config`: a copy of the configuration in force
 - `Start() error`: start the processor; a repeated call is a no-op
 - `Stop(timeout ...time.Duration) error`: close emission, drain the accepted records, sync the file and join the processor; `Start` may follow
@@ -33,12 +34,12 @@ Arguments are kept as positional values, a JSON array in JSON format, except by 
 - `SetLevel(level int64)`: change the threshold without a restart
 - `Flags() int64`: the default flags from `show_timestamp` and `show_level`, to combine with `FlagKV`
 - `SetContextKeys(tag string, vals ...string)`: name the keys of `Context.Tag` and up to `ContextSlots` (3) counters; an empty name is omitted
-- `Dropped() uint64`: records lost since the logger was made, refused by a full queue or a stop under way, or failed at the output; the PROC heartbeat's `total_dropped_logs`. Records logged while stopped are not counted
+- `Dropped() uint64`: records lost since the logger was made: refused by a full queue, a stop under way or a restart from `ApplyConfig`, failed at the output, or deleted with an active file over the total; the PROC heartbeat's `total_dropped_logs`. Records logged while stopped are not counted
 
 ## Host Integration
 
 - `SetConsoleWriter(w io.Writer)`: console output goes to `w` for every `console_target`; nil restores stdout and stderr. It holds across `ApplyConfig`
-- `SetErrorHandler(fn func(string))`: internal diagnostics go to `fn` instead of stderr; required where stderr writes corrupt a TUI
+- `SetErrorHandler(fn func(string))`: internal diagnostics go to `fn` instead of stderr, their default; required where stderr writes corrupt a TUI
 - `SetSpawn(fn func(func()))`: the launcher `Start` runs the processor with, for hosts that own panic recovery; call it before `Start`; nil restores `go`
 
 ## Constants and Helpers
@@ -74,6 +75,8 @@ log: failed to create log directory '/var/log/app': mkdir /var/log/app: permissi
 log: logger not initialized or already shut down
 log: timeout waiting for flush confirmation (1s)
 ```
+
+A refused setting is a `*ConfigError{Key string; Err error}`, `Key` its configuration key. `Validate`, `ApplyConfig`, `ApplyConfigString` and `Build` return every one joined, a line each: `errors.As` finds the first, and the joined error's `Unwrap() []error` lists them all.
 
 ## Thread Safety
 

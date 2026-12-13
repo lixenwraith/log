@@ -93,6 +93,29 @@ func TestRestartWaitsOutASlowDrain(t *testing.T) {
 	})
 }
 
+// A record emitted while ApplyConfig restarts the processor finds no queue: it
+// is counted as dropped, not lost unseen
+func TestRecordsDuringARestartCountAsDropped(t *testing.T) {
+	l := NewLogger()
+	mustNoErr(t, l.ApplyConfig(DefaultConfig()), "ApplyConfig")
+	w := &blockedWriter{entered: make(chan struct{}), release: make(chan struct{})}
+	l.state.StdoutWriter.Store(&sink{w: w})
+	mustNoErr(t, l.Start(), "Start")
+	l.Info("slow")
+	<-w.entered
+	done := make(chan error, 1)
+	go func() { done <- l.ApplyConfigString("buffer_size=10") }()
+	mustEventually(t, time.Second, "restart began", func() bool { return !l.state.Started.Load() })
+	l.Info("during the restart")
+	equal(t, l.Dropped(), uint64(1), "dropped during the restart")
+	close(w.release)
+	mustNoErr(t, <-done, "restart")
+	mustNoErr(t, l.Stop(time.Second), "Stop")
+	l.Info("while stopped")
+	equal(t, l.Dropped(), uint64(1), "a stopped logger counts nothing")
+	mustNoErr(t, l.Shutdown(time.Second), "Shutdown")
+}
+
 // TestLoggingOnStoppedLogger verifies records submitted while stopped are discarded.
 func TestLoggingOnStoppedLogger(t *testing.T) {
 	logger, tmpDir := newTestLogger(t)
@@ -109,7 +132,8 @@ func TestLoggingOnStoppedLogger(t *testing.T) {
 	notContains(t, content, "this should NOT be logged", "post-stop record")
 }
 
-// TestShutdownTerminalState verifies Shutdown is terminal and non-restartable.
+// TestShutdownTerminalState verifies a shut down logger stays closed until a
+// fresh ApplyConfig.
 func TestShutdownTerminalState(t *testing.T) {
 	logger, _ := newTestLogger(t)
 

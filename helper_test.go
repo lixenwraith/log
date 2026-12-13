@@ -1,6 +1,7 @@
 package log
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -69,6 +70,24 @@ func errContains(tb testing.TB, err error, sub, ctx string) {
 	case !strings.Contains(err.Error(), sub):
 		tb.Errorf("%s: error %q does not contain %q", ctx, err, sub)
 	}
+}
+
+// configErrorKeys lists the keys of a joined error whose parts are each a *ConfigError
+func configErrorKeys(tb testing.TB, err error) string {
+	tb.Helper()
+	joined, ok := err.(interface{ Unwrap() []error })
+	if !ok {
+		tb.Fatalf("not a joined error: %v", err)
+	}
+	var keys []string
+	for _, e := range joined.Unwrap() {
+		var ce *ConfigError
+		if !errors.As(e, &ce) {
+			tb.Fatalf("not a ConfigError: %v", e)
+		}
+		keys = append(keys, ce.Key)
+	}
+	return strings.Join(keys, " ")
 }
 
 func mustErr(tb testing.TB, err error, ctx string) {

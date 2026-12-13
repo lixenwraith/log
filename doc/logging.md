@@ -84,4 +84,4 @@ func validate(amount float64) {
 
 ## Internal Errors
 
-Failures inside the logger (rotation, sync, cleanup, console writes) are diagnostics, not records. They go to the `SetErrorHandler` handler, or to stderr with `internal_errors_to_stderr=true`, and are dropped otherwise. A low disk is also reported once as an ERROR record on the console.
+Failures inside the logger (rotation, sync, cleanup, console writes) are diagnostics, not records. They go to the `SetErrorHandler` handler, or without one to stderr, unless `internal_errors_to_stderr=false` discards them. A low disk is also reported once as an ERROR record on the console.

@@ -112,7 +112,7 @@ func BenchmarkProcessLogRecord(b *testing.B) {
 			c.EnableFile = true
 			c.Directory = b.TempDir()
 			c.Format = "txt"
-			c.MaxSizeKB = 0
+			c.MaxSizeKB, c.MaxTotalSizeKB = 0, 0
 			mustNoErr(b, l.ApplyConfig(c), "ApplyConfig") // not started: the benchmark is the processor
 			b.Cleanup(func() { _ = l.Shutdown() })
 			rec := logRecord{Flags: l.getFlags(), Level: LevelInfo, Args: []any{"benchmark message", 42}}

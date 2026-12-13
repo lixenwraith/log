@@ -29,7 +29,7 @@ Heartbeat fields are keyed (`FlagKV`); txt and json always show their timestamp 
   - `sequence`: heartbeat count, shared by the DISK and SYS records of the same beat
   - `uptime_hours`: since the logger was made
   - `processed_logs`: application records written, heartbeats excluded
-  - `total_dropped_logs`: records lost to a full queue, a stop under way or an output failure, heartbeats included; `Dropped()` reads it too
+  - `total_dropped_logs`: records lost to a full queue, a stop or restart under way or an output failure, or deleted with an active file over the total, heartbeats included; `Dropped()` reads it too
   - `dropped_since_last`: drops since the previous PROC attempt, present when nonzero
 - DISK, level 2
   - `rotated_files`, `deleted_files`, `reopened_files`: rotations, cleanup and retention deletions, and paths reopened after an external rename or removal

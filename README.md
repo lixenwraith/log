@@ -9,7 +9,7 @@ A buffered, rotating file logger for Go with disk management, operational heartb
 ## Key Features
 
 - **Asynchronous logging**: producers never wait for queue capacity or I/O
-- **Rotation and disk management**: size rotation, retention, total-size and free-space limits
+- **Rotation and disk management**: size rotation, retention, total-size and free-space limits that by default delete only the logger's own files
 - **Follows external edits**: a log file replaced, moved or truncated under the logger is picked up
 - **Heartbeats** with logger, disk and runtime statistics
 - **Hot reconfiguration**, draining accepted records before a restart
@@ -67,7 +67,7 @@ Applications enqueue records into a bounded channel. A single background process
 
 Call `ApplyConfig` (or `Build`) and then `Start` before logging. `Stop` drains accepted records and can be followed by `Start`. `Shutdown` also closes the file; after a timeout, retry it to finish cleanup. See the [API reference](doc/api.md) for ownership and concurrency rules.
 
-Hosts that own the terminal, such as TUIs, route console output with `SetConsoleWriter` and internal diagnostics with `SetErrorHandler`.
+The logger's own failures go to stderr. Hosts that own the terminal, such as TUIs, route them with `SetErrorHandler` and console output with `SetConsoleWriter`.
 
 ## Contributing
 

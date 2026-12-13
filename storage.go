@@ -64,12 +64,25 @@ func (l *Logger) performDiskCheck() bool {
 	}
 
 	if spaceToFree > 0 {
-		err := l.cleanOldLogs(spaceToFree)
+		freed, err := l.cleanOldLogs(spaceToFree)
 		// Over the total with no archive left, the active file alone exceeds
-		// it, a record larger than the total in it: rotated, it is an archive
-		// the cleanup takes. Kept, it would stop every record for good.
-		if err != nil && overTotal && l.state.CurrentSize.Load() > 0 && l.rotateLogFile() == nil {
-			err = l.cleanOldLogs(spaceToFree)
+		// it: one record larger than the total, or a total lowered under the
+		// file. Rotated, it is an archive the cleanup takes; kept, it would
+		// stop every record for good. What it held is lost, and counted.
+		if size := l.state.CurrentSize.Load(); err != nil && overTotal && size > 0 {
+			var lost uint64
+			if file, _ := l.state.CurrentFile.Load().(*os.File); file == l.watch.counted {
+				lost = l.watch.records
+			}
+			if l.rotateLogFile() == nil {
+				// Every other file was taken or refused above: what is freed now is the rotated one
+				var took int64
+				if took, err = l.cleanOldLogs(spaceToFree - freed); took > 0 {
+					l.internalLog("active log file rotated and deleted to meet max_total_size_kb: %d bytes, %d records of this run\n", size, lost)
+					l.state.DroppedLogs.Add(lost)
+					l.state.TotalDroppedLogs.Add(lost)
+				}
+			}
 		}
 		if err != nil {
 			// Once an episode, to the host's handler and, as a record, to the
@@ -121,16 +134,17 @@ func (l *Logger) getLogDirSize(c *Config) (int64, error) {
 	return size, nil
 }
 
-// cleanOldLogs removes oldest log files until required space is freed
-func (l *Logger) cleanOldLogs(required int64) error {
+// cleanOldLogs removes the oldest log files until required bytes are freed,
+// and returns what it freed
+func (l *Logger) cleanOldLogs(required int64) (int64, error) {
 	c := l.getConfig()
 	if !c.EnableFile || required <= 0 {
-		return nil
+		return 0, nil
 	}
 	dir := c.Directory
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return fmtErrorf("failed to read log directory '%s' for cleanup: %w", dir, err)
+		return 0, fmtErrorf("failed to read log directory '%s' for cleanup: %w", dir, err)
 	}
 
 	staticLogName := logFileName(c)
@@ -153,7 +167,7 @@ func (l *Logger) cleanOldLogs(required int64) error {
 	}
 
 	if len(logs) == 0 {
-		return fmtErrorf("no old logs available to delete in '%s', needed %d bytes", dir, required)
+		return 0, fmtErrorf("no old logs available to delete in '%s', needed %d bytes", dir, required)
 	}
 
 	sort.Slice(logs, func(i, j int) bool {
@@ -178,9 +192,9 @@ func (l *Logger) cleanOldLogs(required int64) error {
 	}
 
 	if freedSpace < required {
-		return fmtErrorf("could not free enough space in '%s': freed %d bytes, needed %d bytes", dir, freedSpace, required)
+		return freedSpace, fmtErrorf("could not free enough space in '%s': freed %d bytes, needed %d bytes", dir, freedSpace, required)
 	}
-	return nil
+	return freedSpace, nil
 }
 
 // updateEarliestFileTime scans the log directory for the oldest log file
@@ -464,22 +478,26 @@ func (l *Logger) getLogFileCount(c *Config) (int, error) {
 	return count, nil
 }
 
-// matchesLogEntry selects the regular files that cleanup, retention and size
-// limits manage. By extension by default, so files of earlier runs under
-// per-run names are still cleaned, and the logger must own its directory; with
-// CleanupOwnFiles only {name}.{ext} and its archives, so others can share it.
+// cleanupScopes are the name tests of cleanup_scope: which regular files
+// cleanup, retention and the size limits manage. Every scope holds the files
+// the logger itself makes, so its limits never miss its own output.
+var cleanupScopes = map[string]func(name string, c *Config) bool{
+	"own": func(name string, c *Config) bool { return isOwnLogName(name, c.Name, c.Extension) },
+	"prefix": func(name string, c *Config) bool {
+		return isOwnLogName(name, c.Name, c.Extension) ||
+			strings.HasPrefix(name, c.CleanupPrefix) && hasExtension(name, c.Extension)
+	},
+	"extension": func(name string, c *Config) bool { return hasExtension(name, c.Extension) },
+}
+
+// matchesLogEntry selects the files of the configured cleanup scope
 func matchesLogEntry(entry os.DirEntry, c *Config) bool {
-	if !entry.Type().IsRegular() {
-		return false
-	}
-	name := entry.Name()
-	if c.CleanupOwnFiles {
-		return isOwnLogName(name, c.Name, c.Extension)
-	}
-	if c.Extension == "" {
-		return filepath.Ext(name) == ""
-	}
-	return strings.HasSuffix(name, "."+c.Extension)
+	return entry.Type().IsRegular() && cleanupScopes[c.CleanupScope](entry.Name(), c)
+}
+
+// hasExtension reports whether name ends in .ext; every name carries an empty one
+func hasExtension(name, ext string) bool {
+	return ext == "" || strings.HasSuffix(name, "."+ext)
 }
 
 // isOwnLogName reports whether file is base's active file or an archive that

@@ -213,30 +213,6 @@ func TestArchiveCollisionBeyondOneThousand(t *testing.T) {
 	equal(t, l.generateArchiveLogFileName(stamp), base+"_1001.log", "no capped collision reuse")
 }
 
-func TestExtensionlessAccountingAndCleanup(t *testing.T) {
-	l := NewLogger()
-	c := DefaultConfig()
-	c.EnableConsole = false
-	c.EnableFile = true
-	c.Directory = t.TempDir()
-	c.Extension = ""
-	mustNoErr(t, l.ApplyConfig(c), "apply")
-	defer l.Shutdown()
-	for _, name := range []string{"old", "other.txt"} {
-		mustNoErr(t, os.WriteFile(filepath.Join(c.Directory, name), []byte("123"), 0600), "write")
-	}
-	size, err := l.getLogDirSize(c)
-	mustNoErr(t, err, "size")
-	equal(t, size, int64(3), "extensionless size")
-	count, err := l.getLogFileCount(c)
-	mustNoErr(t, err, "count")
-	equal(t, count, 2, "extensionless count")
-	mustNoErr(t, l.cleanOldLogs(0), "zero demand does not remove archives")
-	mustNoErr(t, l.cleanOldLogs(3), "cleanup")
-	_, err = os.Stat(filepath.Join(c.Directory, "other.txt"))
-	mustNoErr(t, err, "other extension preserved")
-}
-
 func TestTextSanitizesMetadata(t *testing.T) {
 	var out bytes.Buffer
 	l := NewLogger()

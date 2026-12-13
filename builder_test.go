@@ -18,6 +18,7 @@ func TestBuilderBuild(t *testing.T) {
 		EnableConsole(false).
 		EnableFile(true).
 		MaxSizeMB(10).
+		MaxTotalSizeMB(50).
 		HeartbeatLevel(2).
 		Build()
 
@@ -52,7 +53,7 @@ func TestBuilderUnitConversion(t *testing.T) {
 	}{
 		{"MaxSizeKB", func(b *Builder) *Builder { return b.MaxSizeKB(512) }, func(c *Config) int64 { return c.MaxSizeKB }, 512},
 		{"MaxSizeMB", func(b *Builder) *Builder { return b.MaxSizeMB(2) }, func(c *Config) int64 { return c.MaxSizeKB }, 2 * sizeMultiplier},
-		{"MaxTotalSizeKB", func(b *Builder) *Builder { return b.MaxTotalSizeKB(512) }, func(c *Config) int64 { return c.MaxTotalSizeKB }, 512},
+		{"MaxTotalSizeKB", func(b *Builder) *Builder { return b.MaxTotalSizeKB(2048) }, func(c *Config) int64 { return c.MaxTotalSizeKB }, 2048},
 		{"MaxTotalSizeMB", func(b *Builder) *Builder { return b.MaxTotalSizeMB(3) }, func(c *Config) int64 { return c.MaxTotalSizeKB }, 3 * sizeMultiplier},
 		{"MinDiskFreeKB", func(b *Builder) *Builder { return b.MinDiskFreeKB(64) }, func(c *Config) int64 { return c.MinDiskFreeKB }, 64},
 		{"MinDiskFreeMB", func(b *Builder) *Builder { return b.MinDiskFreeMB(4) }, func(c *Config) int64 { return c.MinDiskFreeKB }, 4 * sizeMultiplier},
@@ -104,6 +105,11 @@ func TestBuilderValidationFailure(t *testing.T) {
 		}
 	})
 
+	t.Run("a setter's refusal names its key", func(t *testing.T) {
+		_, err := NewBuilder().LevelString("loud").MaxSizeMB(-1).MaxTotalSizeMB(-1).MinDiskFreeMB(-1).Build()
+		equal(t, configErrorKeys(t, err), "level max_size_kb max_total_size_kb min_disk_free_kb", "keys")
+	})
+
 	t.Run("unwritable directory", func(t *testing.T) {
 		// Directory mode is not enforced against uid 0
 		if os.Geteuid() == 0 {
@@ -125,9 +131,10 @@ func TestBuilderValidationFailure(t *testing.T) {
 	})
 }
 
-// TestBuilderDefaults verifies an unconfigured builder yields the package defaults.
+// TestBuilderDefaults verifies an unconfigured builder yields the package
+// defaults, a zero-value Builder as one from NewBuilder.
 func TestBuilderDefaults(t *testing.T) {
-	logger, err := NewBuilder().EnableConsole(false).Build()
+	logger, err := new(Builder).EnableConsole(false).Build()
 	mustNoErr(t, err, "Build")
 	t.Cleanup(func() { _ = logger.Shutdown() })
 

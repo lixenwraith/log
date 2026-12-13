@@ -63,7 +63,8 @@ func (l *Logger) emit(ctx Context, flags, level, depth int64, args []any) {
 }
 
 // internalLog reports logger diagnostics to the registered handler, or to
-// stderr when configured. Hosts owning a terminal must register a handler.
+// stderr unless internal_errors_to_stderr is off. Hosts owning a terminal must
+// register a handler.
 // The message carries the "log: " prefix once, not again for each error in it.
 func (l *Logger) internalLog(format string, args ...any) {
 	if !strings.HasPrefix(format, "log: ") {

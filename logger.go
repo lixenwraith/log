@@ -6,6 +6,7 @@ import (
 	"maps"
 	"math"
 	"os"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -27,6 +28,7 @@ type Logger struct {
 	sendMu        sync.RWMutex // joins enqueues before detaching a processor
 	processorErr  error        // written by processor, read only after ProcDone closes
 	watch         fileWatch    // processor goroutine only
+	restarting    bool         // under initMu: applyConfig is restarting the processor
 }
 
 // levelOff closes the emit gate without touching configuration
@@ -36,7 +38,6 @@ const levelOff int64 = math.MaxInt64
 func NewLogger() *Logger {
 	l := &Logger{}
 
-	// Set default configuration
 	defaultCfg := DefaultConfig()
 	l.currentConfig.Store(defaultCfg)
 	l.rebuildFormatter(defaultCfg)
@@ -46,7 +47,6 @@ func NewLogger() *Logger {
 	l.state.Flags.Store(flagsFromConfig(defaultCfg))
 	l.state.TraceDepth.Store(defaultCfg.TraceDepth)
 
-	// Initialize the state
 	l.state.IsInitialized.Store(false)
 	l.state.LoggerDisabled.Store(false)
 	l.state.ShutdownCalled.Store(false)
@@ -56,7 +56,6 @@ func NewLogger() *Logger {
 	l.state.CurrentSize.Store(0)
 	l.state.EarliestFileTime.Store(time.Time{})
 
-	// Initialize heartbeat counters
 	l.state.HeartbeatSequence.Store(0)
 	l.state.LoggerStartTime.Store(time.Now())
 	l.state.TotalLogsProcessed.Store(0)
@@ -98,14 +97,16 @@ func (l *Logger) ApplyConfigString(overrides ...string) error {
 	for _, override := range overrides {
 		key, value, err := parseKeyValue(override)
 		if err == nil {
-			err = applyConfigField(cfg, key, value)
+			if err = applyConfigField(cfg, key, value); err != nil {
+				err = &ConfigError{Key: key, Err: err}
+			}
 		}
 		if err != nil {
 			errs = append(errs, err)
 		}
 	}
-	if len(errs) > 0 {
-		return combineConfigErrors(errs)
+	if err := errors.Join(errs...); err != nil {
+		return err
 	}
 
 	if err := cfg.Validate(); err != nil {
@@ -126,6 +127,15 @@ func (l *Logger) getConfig() *Config {
 
 // applyConfig is the internal implementation for applying configuration, assuming initMu is held
 func (l *Logger) applyConfig(cfg *Config) error {
+	// Resolved once: a later chdir moves neither the file written nor what
+	// cleanup deletes. A console-only logger needs no working directory.
+	if cfg.EnableFile {
+		dir, err := filepath.Abs(cfg.Directory)
+		if err != nil {
+			return fmtErrorf("failed to resolve log directory '%s': %w", cfg.Directory, err)
+		}
+		cfg.Directory = dir
+	}
 	oldCfg := l.getConfig()
 	wasStarted := l.state.Started.Load()
 	needsRestart := wasStarted && configRequiresRestart(oldCfg, cfg)
@@ -158,6 +168,10 @@ func (l *Logger) applyConfig(cfg *Config) error {
 	// same: the new file may be what recovers from that failure.
 	if needsRestart || wasStarted && needsNewFile {
 		needsRestart = true
+		// The gate stays open across the restart: a record emitted meanwhile
+		// finds no queue and is counted as dropped
+		l.restarting = true
+		defer func() { l.restarting = false; l.refreshLevelGate() }()
 		wait := max(restartWaitTime, 2*time.Duration(oldCfg.FlushIntervalMs)*time.Millisecond)
 		if err := l.stopLocked(wait); err != nil {
 			if !l.state.ProcessorExited.Load() {
@@ -195,9 +209,6 @@ func (l *Logger) applyConfig(cfg *Config) error {
 	l.state.IsInitialized.Store(true)
 	l.state.ShutdownCalled.Store(false)
 	l.state.LoggerDisabled.Store(false)
-	// The new limits are checked afresh, and a failure then is a new episode
-	l.state.DiskFullLogged.Store(false)
-	l.state.DiskStatusOK.Store(true)
 	l.refreshLevelGate()
 	if needsRestart {
 		return l.startLocked()
@@ -231,6 +242,9 @@ func (l *Logger) startLocked() error {
 	stop, done := make(chan struct{}), make(chan struct{})
 	flush := make(chan flushRequest, 1)
 	l.processorErr = nil
+	// The processor checks the limits as it starts, and reports a failure
+	// then as a new episode; a live ApplyConfig keeps the disk state
+	l.state.DiskFullLogged.Store(false)
 	l.sendMu.Lock()
 	l.state.ActiveLogChannel.Store(ch)
 	l.state.ProcStop.Store(stop)
@@ -441,7 +455,8 @@ func (l *Logger) Flags() int64 {
 }
 
 // Dropped is how many records were lost since the logger was made: refused by a
-// full queue or a stop under way, or failed at the output. Records logged while
+// full queue, a stop under way or a restart from ApplyConfig, failed at the
+// output, or deleted with an active file over the total. Records logged while
 // stopped are not counted. It is the PROC heartbeat's total_dropped_logs.
 func (l *Logger) Dropped() uint64 {
 	return l.state.TotalDroppedLogs.Load()
@@ -489,11 +504,11 @@ func flagsFromConfig(cfg *Config) int64 {
 	return flags
 }
 
-// refreshLevelGate recomputes the emit gate from lifecycle state.
-// MUST be called after every transition of IsInitialized, Started,
+// refreshLevelGate recomputes the emit gate from lifecycle state, under initMu.
+// MUST be called after every transition of IsInitialized, Started, restarting,
 // LoggerDisabled, or ShutdownCalled.
 func (l *Logger) refreshLevelGate() {
-	if !l.state.IsInitialized.Load() || !l.state.Started.Load() ||
+	if !l.state.IsInitialized.Load() || !l.state.Started.Load() && !l.restarting ||
 		l.state.LoggerDisabled.Load() || l.state.ShutdownCalled.Load() {
 		l.state.Level.Store(levelOff)
 		return

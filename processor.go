@@ -195,6 +195,10 @@ func (l *Logger) processLogRecord(record logRecord) int64 {
 		l.performDiskCheck()
 		return 0
 	}
+	if l.watch.counted != file {
+		l.watch.counted, l.watch.records = file, 0
+	}
+	l.watch.records++
 	if consoleErr != nil {
 		l.handleFailedSend()
 	} else if !record.heartbeat {
@@ -214,7 +218,6 @@ func (l *Logger) handleFlushTick() {
 	}
 }
 
-// handleRetentionCheck performs file retention check and cleanup
 func (l *Logger) handleRetentionCheck() {
 	c := l.getConfig()
 	retentionPeriodHrs := c.RetentionPeriodHrs

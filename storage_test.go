@@ -68,7 +68,7 @@ func TestRotationDisabled(t *testing.T) {
 	logger, tmpDir := newTestLogger(t)
 
 	cfg := logger.GetConfig()
-	cfg.MaxSizeKB = 0
+	cfg.MaxSizeKB, cfg.MaxTotalSizeKB = 0, 0 // a total needs a rotation size
 	mustNoErr(t, logger.ApplyConfig(cfg), "ApplyConfig")
 
 	data := strings.Repeat("y", 5000)
@@ -84,17 +84,19 @@ func TestRotationDisabled(t *testing.T) {
 // TestDiskSpaceManagement verifies total-size enforcement deletes oldest archives first.
 func TestDiskSpaceManagement(t *testing.T) {
 	logger, tmpDir := newTestLogger(t)
+	mustNoErr(t, logger.Stop(), "Stop") // the test runs the check, not the processor beside it
 
 	// Five archives, 2000 bytes each, oldest last
 	const archives = 5
 	for i := range archives {
-		path := filepath.Join(tmpDir, fmt.Sprintf("log_old_%d.log", i))
+		path := filepath.Join(tmpDir, fmt.Sprintf("log_26010%d_000000.log", i+1))
 		mustNoErr(t, os.WriteFile(path, []byte(strings.Repeat("a", 2000)), 0644), "WriteFile")
 		old := time.Now().Add(-time.Duration(i+1) * 24 * time.Hour)
 		mustNoErr(t, os.Chtimes(path, old, old), "Chtimes")
 	}
 
 	cfg := logger.GetConfig()
+	cfg.MaxSizeKB = 1
 	cfg.MaxTotalSizeKB = 1 // 1000 bytes; 10000 present
 	cfg.MinDiskFreeKB = 0  // isolate the total-size branch
 	mustNoErr(t, logger.ApplyConfig(cfg), "ApplyConfig")
@@ -116,20 +118,22 @@ func TestCleanOldLogsInsufficient(t *testing.T) {
 	logger, _ := newTestLogger(t)
 
 	// Only the active file exists, and it is excluded from deletion
-	errContains(t, logger.cleanOldLogs(1000), "no old logs available to delete", "cleanOldLogs")
-	noErr(t, logger.cleanOldLogs(0), "cleanOldLogs with no requirement")
+	_, err := logger.cleanOldLogs(1000)
+	errContains(t, err, "no old logs available to delete", "cleanOldLogs")
+	_, err = logger.cleanOldLogs(0)
+	noErr(t, err, "cleanOldLogs with no requirement")
 }
 
 // TestRetentionPolicy verifies age-based deletion spares recent and active files.
 func TestRetentionPolicy(t *testing.T) {
 	logger, tmpDir := newTestLogger(t)
 
-	expired := filepath.Join(tmpDir, "log_expired.log")
+	expired := filepath.Join(tmpDir, "log_260101_000000.log")
 	mustNoErr(t, os.WriteFile(expired, []byte("old data"), 0644), "WriteFile expired")
 	oldTime := time.Now().Add(-2 * time.Hour)
 	mustNoErr(t, os.Chtimes(expired, oldTime, oldTime), "Chtimes")
 
-	fresh := filepath.Join(tmpDir, "log_fresh.log")
+	fresh := filepath.Join(tmpDir, "log_260102_000000.log")
 	mustNoErr(t, os.WriteFile(fresh, []byte("new data"), 0644), "WriteFile fresh")
 
 	cfg := logger.GetConfig()
@@ -154,7 +158,7 @@ func TestRetentionPolicy(t *testing.T) {
 func TestRetentionDisabled(t *testing.T) {
 	logger, tmpDir := newTestLogger(t)
 
-	archive := filepath.Join(tmpDir, "log_ancient.log")
+	archive := filepath.Join(tmpDir, "log_260101_000000.log")
 	mustNoErr(t, os.WriteFile(archive, []byte("data"), 0644), "WriteFile")
 	old := time.Now().Add(-1000 * time.Hour)
 	mustNoErr(t, os.Chtimes(archive, old, old), "Chtimes")
@@ -166,19 +170,21 @@ func TestRetentionDisabled(t *testing.T) {
 	}
 }
 
-// TestLogDirAccounting verifies size and count helpers filter on extension.
+// TestLogDirAccounting verifies the size and count helpers take every file
+// with the extension under the extension scope.
 func TestLogDirAccounting(t *testing.T) {
 	logger, tmpDir := newTestLogger(t)
 
 	const files, size = 3, 500
 	for i := range files {
-		path := filepath.Join(tmpDir, fmt.Sprintf("log_%d.log", i))
+		path := filepath.Join(tmpDir, fmt.Sprintf("other_%d.log", i))
 		mustNoErr(t, os.WriteFile(path, []byte(strings.Repeat("z", size)), 0644), "WriteFile")
 	}
 	// Non-matching extension must be excluded from both helpers
 	mustNoErr(t, os.WriteFile(filepath.Join(tmpDir, "notes.txt"), []byte("ignored"), 0644), "WriteFile txt")
 
-	c := logger.getConfig()
+	c := logger.GetConfig()
+	c.CleanupScope = "extension"
 	dirSize, err := logger.getLogDirSize(c)
 	mustNoErr(t, err, "getLogDirSize")
 	// The active file is present but empty
@@ -189,7 +195,6 @@ func TestLogDirAccounting(t *testing.T) {
 	equal(t, count, files+1, "getLogFileCount")
 
 	// Missing directories are not an error condition
-	c = c.Clone()
 	c.Directory = filepath.Join(tmpDir, "absent")
 	dirSize, err = logger.getLogDirSize(c)
 	mustNoErr(t, err, "getLogDirSize on missing dir")
@@ -224,17 +229,16 @@ func TestArchiveNaming(t *testing.T) {
 	isTrue(t, strings.HasSuffix(second, ".log"), "archive extension")
 }
 
-// With cleanup_own_files, size limits, cleanup and retention see only the
-// logger's file and the archives it names: other names, per-run names and
-// other programs' files sharing the directory survive.
-func TestCleanupOwnFilesSparesOtherFiles(t *testing.T) {
+// By default size limits, cleanup and retention see only the logger's file
+// and the archives it names: other names, per-run names and other programs'
+// files sharing the directory survive.
+func TestOwnScopeSparesOtherFiles(t *testing.T) {
 	l := NewLogger()
 	c := DefaultConfig()
 	c.EnableConsole = false
 	c.EnableFile = true
 	c.Directory = t.TempDir()
 	c.Name = "app"
-	c.CleanupOwnFiles = true
 	c.RetentionPeriodHrs = 1
 	mustNoErr(t, l.ApplyConfig(c), "apply") // not started: the test runs cleanup
 	defer l.Shutdown()
@@ -267,11 +271,76 @@ func TestCleanupOwnFilesSparesOtherFiles(t *testing.T) {
 		_, err := os.Stat(filepath.Join(c.Directory, name))
 		isTrue(t, os.IsNotExist(err), name+" expired")
 	}
-	errContains(t, l.cleanOldLogs(1), "no old logs", "other files are not candidates")
+	_, err = l.cleanOldLogs(1)
+	errContains(t, err, "no old logs", "other files are not candidates")
 	for _, name := range others {
 		_, err := os.Stat(filepath.Join(c.Directory, name))
 		noErr(t, err, name+" kept")
 	}
+}
+
+// The prefix scope adds, to the logger's own files, those that start with
+// cleanup_prefix and carry the extension, as the per-run names of earlier
+// runs do, and nothing else
+func TestPrefixScopeTakesEarlierRuns(t *testing.T) {
+	dir := t.TempDir()
+	l, err := NewBuilder().Directory(dir).Name("session").Extension("jsonl").EnableFile(true).EnableConsole(false).
+		CleanupScope("prefix").CleanupPrefix("run-").RetentionPeriodHrs(1).Build()
+	mustNoErr(t, err, "Build") // not started: the test runs cleanup
+	defer l.Shutdown()
+
+	old := time.Now().Add(-2 * time.Hour)
+	write := func(names ...string) {
+		for _, name := range names {
+			path := filepath.Join(dir, name)
+			mustNoErr(t, os.WriteFile(path, []byte("0123456789"), 0644), name)
+			mustNoErr(t, os.Chtimes(path, old, old), name)
+		}
+	}
+	earlier := []string{"run-1.jsonl", "run-2_260102_030405.jsonl", "run-snap-1.jsonl", "session_260102_030405.jsonl"}
+	others := []string{"dataset.jsonl", "run-1.log", "run-1.pprof", "rerun-1.jsonl"}
+	write(earlier...)
+	write(others...)
+
+	size, err := l.getLogDirSize(l.getConfig())
+	mustNoErr(t, err, "size")
+	equal(t, size, int64(10*len(earlier)), "size counts the empty active file and the earlier runs")
+	mustNoErr(t, l.cleanExpiredLogs(old), "retention")
+	for _, name := range earlier {
+		_, err := os.Stat(filepath.Join(dir, name))
+		isTrue(t, os.IsNotExist(err), name+" expired")
+	}
+	for _, name := range append(others, "session.jsonl") {
+		_, err := os.Stat(filepath.Join(dir, name))
+		noErr(t, err, name+" kept")
+	}
+}
+
+// A name that holds a dot, with no extension, is the logger's own all the
+// same: its file and archives are counted and cleaned, nothing else is
+func TestOwnScopeWithADottedNameAndNoExtension(t *testing.T) {
+	l := NewLogger()
+	c := DefaultConfig()
+	c.EnableConsole = false
+	c.EnableFile = true
+	c.Directory = t.TempDir()
+	c.Name, c.Extension = "server.log", ""
+	mustNoErr(t, l.ApplyConfig(c), "apply") // not started: the test runs cleanup
+	defer l.Shutdown()
+	for _, name := range []string{"server.log_260102_030405", "server.log.bak", "LICENSE", "other.txt"} {
+		mustNoErr(t, os.WriteFile(filepath.Join(c.Directory, name), []byte("123"), 0600), name)
+	}
+	size, err := l.getLogDirSize(c)
+	mustNoErr(t, err, "size")
+	equal(t, size, int64(3), "the archive, beside the empty active file")
+	count, err := l.getLogFileCount(c)
+	mustNoErr(t, err, "count")
+	equal(t, count, 2, "the active file and its archive")
+	_, err = l.cleanOldLogs(3)
+	mustNoErr(t, err, "cleanup")
+	entries, err := os.ReadDir(c.Directory)
+	mustNoErr(t, err, "ReadDir")
+	equal(t, len(entries), 4, "the active file and the three foreign files")
 }
 
 // followLogger returns a started txt logger writing dir/app.log, and the
@@ -458,7 +527,8 @@ func TestCleanupSparesOpenFile(t *testing.T) {
 	l, path, _ := followLogger(t, 0)
 	logFlush(t, l, "before")
 	mustNoErr(t, l.Stop(5*time.Second), "Stop") // own the file state from the test goroutine
-	moved := filepath.Join(filepath.Dir(path), "app-keep.log")
+	// An archive's name, so in scope: only being the open file spares it
+	moved := filepath.Join(filepath.Dir(path), "app_260102_030405.log")
 	mustNoErr(t, os.Rename(path, moved), "mv")
 	old := time.Now().Add(-48 * time.Hour)
 	mustNoErr(t, os.Chtimes(moved, old, old), "age")
@@ -466,22 +536,29 @@ func TestCleanupSparesOpenFile(t *testing.T) {
 	c.RetentionPeriodHrs = 1
 	mustNoErr(t, l.ApplyConfig(c), "ApplyConfig")
 
-	errContains(t, l.cleanOldLogs(1), "no old logs", "size cleanup")
+	_, err := l.cleanOldLogs(1)
+	errContains(t, err, "no old logs", "size cleanup")
 	mustNoErr(t, l.cleanExpiredLogs(old), "retention cleanup")
-	_, err := os.Stat(moved)
+	_, err = os.Stat(moved)
 	mustNoErr(t, err, "open file kept")
 	equal(t, l.state.TotalDeletions.Load(), uint64(0), "deletions")
 }
 
 // An active file that alone exceeds the total, one record larger than it, is
-// rotated out and deleted: kept, it would stop every later record for good
+// rotated out and deleted once the archives are gone: kept, it would stop
+// every later record for good. The loss is reported and its records are
+// counted as dropped.
 func TestActiveFileOverTheTotalIsRotatedOut(t *testing.T) {
-	l, path, _ := followLogger(t, 1)
+	l, path, diags := followLogger(t, 1)
 	c := l.GetConfig()
 	c.MaxTotalSizeKB = 1
 	mustNoErr(t, l.ApplyConfig(c), "ApplyConfig")
+	logFlush(t, l, "an earlier record, rotated out before the large one")
 	logFlush(t, l, strings.Repeat("a", 1500))
 	mustNoErr(t, l.Stop(5*time.Second), "Stop") // own the file state from the test goroutine
+	// Over the total too: freeing it leaves less to free than the check first asked
+	archive := filepath.Join(filepath.Dir(path), "app_260102_030405.log")
+	mustNoErr(t, os.WriteFile(archive, []byte(strings.Repeat("b", 2000)), 0644), "archive")
 	isTrue(t, l.performDiskCheck(), "disk check")
 	fi, err := os.Stat(path)
 	mustNoErr(t, err, "active file")
@@ -489,6 +566,33 @@ func TestActiveFileOverTheTotalIsRotatedOut(t *testing.T) {
 	entries, err := os.ReadDir(filepath.Dir(path))
 	mustNoErr(t, err, "ReadDir")
 	equal(t, len(entries), 1, "files left, the active one alone")
+	equal(t, l.Dropped(), uint64(1), "the deleted record counts as dropped")
+	if d := diags(); len(d) != 1 || !strings.Contains(d[0], "rotated and deleted") || !strings.Contains(d[0], "1 records") {
+		t.Errorf("diagnostics %q", d)
+	}
+}
+
+// A live ApplyConfig keeps the disk state: only a processor's own check, as at
+// its restart, lets records back into the file, and reports a disk still low
+// as a new episode
+func TestLiveApplyKeepsDiskState(t *testing.T) {
+	l, path, diags := followLogger(t, 0)
+	low := "min_disk_free_kb=1099511627776" // more than a volume has free
+	mustNoErr(t, l.ApplyConfigString(low, "buffer_size=64"), "restart on a low disk")
+	logFlush(t, l, "low") // processed after the new processor's check
+	mustNoErr(t, l.ApplyConfigString("level=debug"), "live change")
+	logFlush(t, l, "held")
+	equal(t, l.Dropped(), uint64(2), "dropped across the live change")
+	equal(t, len(diags()), 1, "reports of the episode")
+	mustNoErr(t, l.ApplyConfigString("buffer_size=32"), "restart, still low")
+	logFlush(t, l, "held again")
+	equal(t, len(diags()), 2, "reports once the processor restarted")
+	mustNoErr(t, l.ApplyConfigString("min_disk_free_kb=0", "buffer_size=64"), "restart, limit lifted")
+	logFlush(t, l, "after")
+	data, err := os.ReadFile(path)
+	mustNoErr(t, err, "read")
+	notContains(t, string(data), "held", "file while the disk is low")
+	contains(t, string(data), "after", "file after the restart's check")
 }
 
 // A low disk stops the file alone: the console still shows the record, which

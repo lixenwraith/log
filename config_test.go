@@ -1,6 +1,7 @@
 package log
 
 import (
+	"errors"
 	"strings"
 	"sync"
 	"testing"
@@ -24,6 +25,10 @@ func TestDefaultConfig(t *testing.T) {
 	isTrue(t, cfg.ShowLevel, "ShowLevel")
 	isTrue(t, cfg.EnableConsole, "EnableConsole")
 	isFalse(t, cfg.EnableFile, "EnableFile")
+	// The safe side of each: delete own files only, refuse a link, report failures
+	equal(t, cfg.CleanupScope, "own", "CleanupScope")
+	isFalse(t, cfg.FollowSymlinks, "FollowSymlinks")
+	isTrue(t, cfg.InternalErrorsToStderr, "InternalErrorsToStderr")
 
 	noErr(t, cfg.Validate(), "default config must validate")
 
@@ -70,18 +75,21 @@ func TestConfigValidate(t *testing.T) {
 		{"invalid console target", func(c *Config) { c.ConsoleTarget = "invalid" }, "invalid console_target"},
 		{"zero buffer size", func(c *Config) { c.BufferSize = 0 }, "buffer_size must be positive"},
 		{"negative buffer size", func(c *Config) { c.BufferSize = -1 }, "buffer_size must be positive"},
-		{"negative max size", func(c *Config) { c.MaxSizeKB = -1 }, "size limits cannot be negative"},
-		{"negative total size", func(c *Config) { c.MaxTotalSizeKB = -1 }, "size limits cannot be negative"},
-		{"negative min disk free", func(c *Config) { c.MinDiskFreeKB = -1 }, "size limits cannot be negative"},
-		{"zero flush interval", func(c *Config) { c.FlushIntervalMs = 0 }, "interval settings must be positive"},
-		{"zero disk check interval", func(c *Config) { c.DiskCheckIntervalMs = 0 }, "interval settings must be positive"},
+		{"negative max size", func(c *Config) { c.MaxSizeKB = -1 }, "max_size_kb cannot be negative"},
+		{"negative total size", func(c *Config) { c.MaxTotalSizeKB = -1 }, "max_total_size_kb cannot be negative"},
+		{"negative min disk free", func(c *Config) { c.MinDiskFreeKB = -1 }, "min_disk_free_kb cannot be negative"},
+		{"zero flush interval", func(c *Config) { c.FlushIntervalMs = 0 }, "flush_interval_ms must be positive"},
+		{"zero disk check interval", func(c *Config) { c.DiskCheckIntervalMs = 0 }, "disk_check_interval_ms must be positive"},
 		{"negative trace depth", func(c *Config) { c.TraceDepth = -1 }, "trace_depth must be between 0 and 10"},
 		{"excessive trace depth", func(c *Config) { c.TraceDepth = 11 }, "trace_depth must be between 0 and 10"},
 		{"boundary trace depth", func(c *Config) { c.TraceDepth = 10 }, ""},
-		{"negative retention", func(c *Config) { c.RetentionPeriodHrs = -1 }, "retention settings cannot be negative"},
+		{"negative retention", func(c *Config) { c.RetentionPeriodHrs = -1 }, "retention_period_hrs cannot be negative"},
 		{"invalid heartbeat level", func(c *Config) { c.HeartbeatLevel = 4 }, "heartbeat_level must be between 0 and 3"},
-		{"file mode beyond permission bits", func(c *Config) { c.FileMode = 0o1600 }, "file_mode must be permission bits"},
-		{"file mode the owner cannot write", func(c *Config) { c.FileMode = 0o400 }, "file_mode must be permission bits"},
+		{"unknown cleanup scope", func(c *Config) { c.CleanupScope = "all" }, "invalid cleanup_scope"},
+		{"extension scope without an extension", func(c *Config) { c.CleanupScope, c.Extension = "extension", "" }, "needs an extension"},
+		{"prefix scope without a prefix", func(c *Config) { c.CleanupScope = "prefix" }, "cleanup_prefix cannot be empty"},
+		{"prefix with a separator", func(c *Config) { c.CleanupScope, c.CleanupPrefix = "prefix", "../run-" }, "cleanup_prefix must be the start of a filename"},
+		{"prefix scope", func(c *Config) { c.CleanupScope, c.CleanupPrefix = "prefix", "run-" }, ""},
 		{
 			name:      "retention enabled without check interval",
 			modify:    func(c *Config) { c.RetentionPeriodHrs = 1; c.RetentionCheckMins = 0 },
@@ -132,6 +140,8 @@ func TestConfigRequiresRestart(t *testing.T) {
 		{"directory", func(c *Config) { c.Directory = "/other" }, true},
 		{"name", func(c *Config) { c.Name = "other" }, true},
 		{"extension", func(c *Config) { c.Extension = "txt" }, true},
+		{"cleanup scope", func(c *Config) { c.CleanupScope = "extension" }, true},
+		{"cleanup prefix", func(c *Config) { c.CleanupPrefix = "run-" }, true},
 		{"flush interval", func(c *Config) { c.FlushIntervalMs = 500 }, true},
 		{"heartbeat level", func(c *Config) { c.HeartbeatLevel = 2 }, true},
 		{"retention period", func(c *Config) { c.RetentionPeriodHrs = 4 }, true},
@@ -147,23 +157,91 @@ func TestConfigRequiresRestart(t *testing.T) {
 	}
 }
 
-// TestCombineConfigErrors verifies aggregation and prefix deduplication.
-func TestCombineConfigErrors(t *testing.T) {
-	if err := combineConfigErrors(nil); err != nil {
-		t.Errorf("empty slice: got %v, want nil", err)
+// A total needs a rotation size within it: a file that passes the total alone
+// is rotated and deleted whole
+func TestSizeLimitsAreCheckedTogether(t *testing.T) {
+	for name, tc := range map[string]struct {
+		size, total int64
+		ok          bool
+	}{
+		"file above the total":    {100000, 5000, false},
+		"no rotation, a total":    {0, 5000, false},
+		"file at the total":       {5000, 5000, true},
+		"no rotation, no total":   {0, 0, true},
+		"a rotation and no total": {100000, 0, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := DefaultConfig()
+			c.MaxSizeKB, c.MaxTotalSizeKB = tc.size, tc.total
+			if err := c.Validate(); tc.ok {
+				noErr(t, err, "Validate")
+			} else {
+				errContains(t, err, "must be from 1 to max_total_size_kb", "Validate")
+			}
+		})
 	}
+}
 
-	single := fmtErrorf("only one")
-	mustEqual(t, combineConfigErrors([]error{single}), single, "single error passthrough")
+// file_mode is one of five modes: the owner reads and writes, nobody executes,
+// others never write. The refusal shows what was read and how to spell it.
+func TestFileModeIsOneOfFive(t *testing.T) {
+	for _, mode := range []int64{0o600, 0o640, 0o644, 0o660, 0o664} {
+		c := DefaultConfig()
+		c.FileMode = mode
+		noErr(t, c.Validate(), "valid mode")
+	}
+	for _, mode := range []int64{0o200, 0o300, 0o400, 0o604, 0o620, 0o666, 0o700, 0o755, 0o1600, 600, -1} {
+		c := DefaultConfig()
+		c.FileMode = mode
+		errContains(t, c.Validate(), "file_mode must be 0600, 0640, 0644, 0660 or 0664", "refused mode")
+	}
+	c := DefaultConfig()
+	c.FileMode = 640 // as a loader reads file_mode = 640
+	err := c.Validate()
+	errContains(t, err, "got 01200 (decimal 640)", "what was read")
+	errContains(t, err, "0o640 in Go and TOML, file_mode=640 in a key=value override", "how to spell it")
+}
 
-	err := combineConfigErrors([]error{fmtErrorf("first"), fmtErrorf("second")})
-	mustErr(t, err, "combineConfigErrors")
-	msg := err.Error()
-	contains(t, msg, "multiple configuration errors", "header")
-	contains(t, msg, "1. first", "first entry")
-	contains(t, msg, "2. second", "second entry")
-	// Per-error "log: " prefixes must be stripped, leaving only the header prefix
-	equal(t, strings.Count(msg, "log: "), 1, "prefix occurrences")
+// A retention check ticks no faster than once a second, and the disk check
+// interval lies within the adaptive bounds instead of being clamped to them
+func TestIntervalFloors(t *testing.T) {
+	for name, tc := range map[string]struct {
+		modify    func(*Config)
+		wantError string
+	}{
+		"retention check below a second": {func(c *Config) { c.RetentionCheckMins = 0.01 }, "retention_check_mins must be at least one second"},
+		"retention check of a second":    {func(c *Config) { c.RetentionCheckMins = 1.0 / 60 }, ""},
+		"disk check below the minimum":   {func(c *Config) { c.DiskCheckIntervalMs = 50 }, "disk_check_interval_ms (50) must be within"},
+		"disk check above the maximum":   {func(c *Config) { c.DiskCheckIntervalMs = 60001 }, "disk_check_interval_ms (60001) must be within"},
+		"disk check at a bound":          {func(c *Config) { c.DiskCheckIntervalMs = 100 }, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := DefaultConfig()
+			tc.modify(c)
+			if err := c.Validate(); tc.wantError == "" {
+				noErr(t, err, "Validate")
+			} else {
+				errContains(t, err, tc.wantError, "Validate")
+			}
+		})
+	}
+}
+
+// Validate returns every failure, each a *ConfigError carrying its key; a
+// single failure reads as its own text
+func TestValidateReturnsEveryFailure(t *testing.T) {
+	c := DefaultConfig()
+	c.Name, c.Format, c.BufferSize, c.MaxTotalSizeKB = "a/b", "xml", -1, -5
+	err := c.Validate()
+	equal(t, configErrorKeys(t, err), "name format buffer_size max_total_size_kb", "keys")
+	equal(t, strings.Count(err.Error(), "\n"), 3, "one line a failure")
+
+	c = DefaultConfig()
+	c.Format = "xml"
+	err = c.Validate()
+	equal(t, err.Error(), "log: invalid format: 'xml' (use txt, json, or raw)", "single failure")
+	var ce *ConfigError
+	isTrue(t, errors.As(err, &ce) && ce.Key == "format", "key of a single failure")
 }
 
 // TestConcurrentApplyConfig verifies reconfiguration under concurrent load.

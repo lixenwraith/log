@@ -57,6 +57,30 @@ func TestApplyConfigRejection(t *testing.T) {
 	mustEqual(t, *logger.GetConfig(), before, "config after rejected applies")
 }
 
+// A relative directory is resolved when the configuration is applied: after a
+// chdir the logger still writes, and would clean, where it started
+func TestDirectoryIsResolvedAtApply(t *testing.T) {
+	t.Chdir(t.TempDir())
+	start, err := os.Getwd()
+	mustNoErr(t, err, "Getwd")
+	l := NewLogger()
+	c := DefaultConfig() // directory ./log
+	c.EnableConsole = false
+	c.EnableFile = true
+	mustNoErr(t, l.ApplyConfig(c), "ApplyConfig")
+	mustNoErr(t, l.Start(), "Start")
+	t.Cleanup(func() { _ = l.Shutdown() })
+	equal(t, l.GetConfig().Directory, filepath.Join(start, "log"), "directory in force")
+
+	t.Chdir(t.TempDir())
+	mustNoErr(t, l.ApplyConfigString("level=debug"), "an override of the configuration in force")
+	l.Info("after chdir")
+	mustNoErr(t, l.Flush(time.Second), "Flush")
+	contains(t, readLog(t, filepath.Join(start, "log")), "after chdir", "record in the first directory")
+	_, err = os.Stat("log")
+	isTrue(t, os.IsNotExist(err), "nothing made in the new working directory")
+}
+
 // A level above every record emits nothing and keeps the configuration valid
 func TestSetLevelKeepsConfigValid(t *testing.T) {
 	logger, _ := newTestLogger(t)
@@ -75,6 +99,7 @@ func TestApplyConfigString(t *testing.T) {
 		name      string
 		overrides []string
 		wantErr   string
+		wantKeys  string // of the refused settings, where every part of the error names one
 		verify    func(t *testing.T, cfg *Config)
 	}{
 		{
@@ -93,12 +118,20 @@ func TestApplyConfigString(t *testing.T) {
 		},
 		{
 			name:      "boolean values",
-			overrides: []string{"enable_console=true", "enable_file=true", "show_timestamp=false", "follow_symlinks=false"},
+			overrides: []string{"enable_console=true", "enable_file=true", "show_timestamp=false", "follow_symlinks=true"},
 			verify: func(t *testing.T, cfg *Config) {
 				isTrue(t, cfg.EnableConsole, "EnableConsole")
 				isTrue(t, cfg.EnableFile, "EnableFile")
 				isFalse(t, cfg.ShowTimestamp, "ShowTimestamp")
-				isFalse(t, cfg.FollowSymlinks, "FollowSymlinks")
+				isTrue(t, cfg.FollowSymlinks, "FollowSymlinks")
+			},
+		},
+		{
+			name:      "cleanup scope and prefix",
+			overrides: []string{"cleanup_scope=prefix", "cleanup_prefix=run-"},
+			verify: func(t *testing.T, cfg *Config) {
+				equal(t, cfg.CleanupScope, "prefix", "CleanupScope")
+				equal(t, cfg.CleanupPrefix, "run-", "CleanupPrefix")
 			},
 		},
 		{
@@ -124,9 +157,15 @@ func TestApplyConfigString(t *testing.T) {
 		// Field parse succeeds; rejection happens in Validate
 		{name: "unvalidated policy", overrides: []string{"sanitization=bogus"}, wantErr: "invalid sanitization policy"},
 		{
-			name:      "multiple errors combined",
+			name:      "every malformed override, a line each",
 			overrides: []string{"unknown_key=1", "buffer_size=x"},
-			wantErr:   "multiple configuration errors",
+			wantErr:   "unknown configuration key 'unknown_key'\nlog: invalid integer value for buffer_size",
+			wantKeys:  "unknown_key buffer_size",
+		},
+		{
+			name:      "every validation failure",
+			overrides: []string{"format=xml", "trace_depth=11"},
+			wantErr:   "invalid format: 'xml' (use txt, json, or raw)\nlog: trace_depth must be between 0 and 10",
 		},
 	}
 
@@ -137,6 +176,9 @@ func TestApplyConfigString(t *testing.T) {
 
 			if tt.wantErr != "" {
 				errContains(t, err, tt.wantErr, "ApplyConfigString")
+				if tt.wantKeys != "" {
+					equal(t, configErrorKeys(t, err), tt.wantKeys, "keys")
+				}
 				equal(t, *logger.GetConfig(), before, "config must be unchanged on error")
 				return
 			}
@@ -213,8 +255,8 @@ func TestLoggerConcurrency(t *testing.T) {
 	wg.Wait()
 	noErr(t, logger.Flush(time.Second), "Flush")
 
-	// Upper bound only: processor-side write/rotation failures increment
-	// DroppedLogs without TotalDroppedLogs, so an exact identity is unsafe
+	// An upper bound: how the records split between processed and dropped
+	// depends on how fast the queue drains
 	processed := logger.state.TotalLogsProcessed.Load()
 	dropped := logger.state.TotalDroppedLogs.Load()
 	if total := uint64(goroutines * perGoroutine); processed+dropped > total {

@@ -3,7 +3,7 @@
 ## Rotation
 
 ```go
-logger.ApplyConfigString("max_size_kb=100000") // rotate at 100 MB
+logger.ApplyConfigString("max_size_kb=100000", "max_total_size_kb=1000000") // rotate at 100 MB, keep 1 GB
 ```
 
 1. Before each write, the logger checks whether the record would take the active file past `max_size_kb`. An empty file is never rotated, so a record larger than the limit gets a file of its own.
@@ -13,7 +13,9 @@ logger.ApplyConfigString("max_size_kb=100000") // rotate at 100 MB
 
 For example `myapp.log` becomes `myapp_240115_143022.log`, then `myapp_240115_143022_1.log` on a collision. Periodic sync, `Flush`, `Stop` and `Shutdown` are the sync points; closing a file alone does not guarantee crash durability. Periodic sync runs only when the file was written since its last successful sync, so an idle logger makes no fsync calls.
 
-Every open of the log path keeps only a regular file and, on unix, never blocks on a FIFO. The first open, in `ApplyConfig`, follows a symlinked path unless `follow_symlinks` is off; the reopens after a rotation or an external change never do. A rotation therefore renames the symlink itself, which becomes the archive, and the new active file is a regular file in the directory.
+Every open of the log path keeps only a regular file and, on unix, never blocks on a FIFO. The first open, in `ApplyConfig`, refuses a symlink at the log path unless `follow_symlinks` is on; the reopens after a rotation or an external change always refuse one. With it on, a link to a missing target creates the target, and a rotation renames the symlink itself, which becomes the archive, the new active file being a regular file in the directory.
+
+`follow_symlinks` guards the file's own name, not the way to it: a symlinked directory in the path is followed by every open and by cleanup, and outside unix systems the key has no effect. Nor does the logger check who may write the directory: keep the log in one that only its owner and trusted users can write.
 
 ## External Edits
 
@@ -31,7 +33,13 @@ The logger writes with `O_APPEND` to whatever file its path names. It checks the
 
 ## Cleanup
 
-By default, use a directory owned by this logger alone: cleanup, retention and the total-size limit select regular files by extension, including files of earlier runs under other names. With `cleanup_own_files`, they select only `{name}.{extension}` and its archives (a counter of at most five digits), so other loggers and programs can share the directory. Either way they spare the active file under any name, directories and symlinks. With an empty extension, only extensionless files match. A console-only logger deletes nothing.
+Cleanup, retention and the total-size limit manage the regular files of `cleanup_scope`, and nothing else in the directory:
+
+- `own`, the default: `{name}.{extension}` and its archives (a counter of at most five digits), so other loggers and programs can share the directory. A name with a dot and an empty extension is matched as it is written.
+- `prefix`: those, and every file that starts with `cleanup_prefix` and carries the extension; with an empty extension the prefix alone selects. It is the scope for per-run names (`app-<time>`), whose earlier runs `own` never sees; two such loggers running at once manage each other's files, the active one included.
+- `extension`: every file with the extension, including other programs' files: for a directory this logger owns alone.
+
+Every scope spares the active file under any name, directories and symlinks. A console-only logger deletes nothing.
 
 ```go
 logger.ApplyConfigString(
@@ -40,9 +48,9 @@ logger.ApplyConfigString(
 )
 ```
 
-When a limit is not met, the logger deletes the oldest archives until it is, counting each in the disk heartbeat's `deleted_files`. An active file that alone exceeds the total, a record larger than it, is rotated and deleted with the archives. While a cleanup cannot meet the limits, records skip the file and count as dropped; the console still gets them. The episode is reported once: to the error handler, and as an ERROR record on the console when it is enabled.
+When a limit is not met, the logger deletes the oldest archives until it is, counting each in the disk heartbeat's `deleted_files`. An active file that alone exceeds the total, one record larger than it or a total lowered under the file, is rotated and deleted with the archives: the loss is reported as an internal error and the records written to it count as dropped. While a cleanup cannot meet the limits, records skip the file and count as dropped; the console still gets them. The episode is reported once: as an internal error, and as an ERROR record on the console when it is enabled.
 
-The limits are checked at start, every `disk_check_interval_ms` (adaptive between `min_check_interval_ms` and `max_check_interval_ms` with `enable_adaptive_interval`), after every 10 MB written and after a failed write; they can be exceeded between checks. `min_disk_free_kb` is inert where statfs is unavailable (Windows, wasm, plan9, OpenBSD, NetBSD, Solaris, illumos).
+The limits are checked when the processor starts, every `disk_check_interval_ms` (adaptive between `min_check_interval_ms` and `max_check_interval_ms` with `enable_adaptive_interval`), after every 10 MB written and after a failed write; they can be exceeded between checks, and a limit changed on a running logger acts at the next one. `min_disk_free_kb` is inert where statfs is unavailable (Windows, wasm, plan9, OpenBSD, NetBSD, Solaris, illumos).
 
 ## Retention
 
