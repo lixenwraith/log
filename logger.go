@@ -3,6 +3,7 @@ package log
 import (
 	"errors"
 	"io"
+	"io/fs"
 	"maps"
 	"math"
 	"os"
@@ -125,16 +126,27 @@ func (l *Logger) getConfig() *Config {
 	return l.currentConfig.Load().(*Config)
 }
 
+// resolveDirectory makes dir absolute, or keeps it as given where the absolute
+// path cannot be had or walked: under a directory closed to this user the
+// relative one still reaches the working directory, and resolving a directory
+// never refuses one that works
+func resolveDirectory(dir string) string {
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return dir
+	}
+	if _, err := os.Stat(abs); errors.Is(err, fs.ErrPermission) {
+		return dir
+	}
+	return abs
+}
+
 // applyConfig is the internal implementation for applying configuration, assuming initMu is held
 func (l *Logger) applyConfig(cfg *Config) error {
 	// Resolved once: a later chdir moves neither the file written nor what
 	// cleanup deletes. A console-only logger needs no working directory.
 	if cfg.EnableFile {
-		dir, err := filepath.Abs(cfg.Directory)
-		if err != nil {
-			return fmtErrorf("failed to resolve log directory '%s': %w", cfg.Directory, err)
-		}
-		cfg.Directory = dir
+		cfg.Directory = resolveDirectory(cfg.Directory)
 	}
 	oldCfg := l.getConfig()
 	wasStarted := l.state.Started.Load()

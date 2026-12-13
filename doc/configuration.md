@@ -20,7 +20,7 @@ if err := logger.ApplyConfigString("extension=txt", "format=txt"); err != nil {
 }
 ```
 
-`ApplyConfig` copies the configuration; the caller may change it afterwards. A failed validation, directory creation or file open leaves the configuration in force unchanged. With `enable_file`, `directory` is made absolute each time a configuration is applied, and `GetConfig` returns that path: a later change of the working directory moves nothing, unless a `Config` still holding a relative path is applied again, so start later changes from `GetConfig` or `ApplyConfigString`.
+`ApplyConfig` copies the configuration; the caller may change it afterwards. A failed validation, directory creation or file open leaves the configuration in force unchanged. With `enable_file`, `directory` is made absolute each time a configuration is applied, and `GetConfig` returns that path: a later change of the working directory moves nothing, unless a `Config` still holding a relative path is applied again, so start later changes from `GetConfig` or `ApplyConfigString`. Where the absolute path cannot be walked (a directory above the working directory closed to the user), `directory` stays as given and follows the working directory.
 
 On a started logger, a change to a key marked *restart* below drains the accepted records with the old configuration and file, waiting up to 5 s, then starts the processor again; a record emitted meanwhile is counted as dropped. The other keys apply at once and keep the disk state: changed limits act at the next disk check.
 

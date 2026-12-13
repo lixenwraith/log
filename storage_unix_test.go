@@ -176,3 +176,28 @@ func TestFlushTickSyncsOnlyAfterAWrite(t *testing.T) {
 	l.handleFlushTick()
 	equal(t, attempts, 2, "a successful sync ends the attempts")
 }
+
+// Under a directory closed to the user the absolute path fails where the
+// relative one works: the directory stays as given and the log is written
+func TestDirectoryStaysAsGivenUnderAClosedDirectory(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("running as root; directory permissions are not enforced")
+	}
+	closed := filepath.Join(t.TempDir(), "closed")
+	mustNoErr(t, os.MkdirAll(filepath.Join(closed, "work"), 0o700), "mkdir")
+	t.Chdir(filepath.Join(closed, "work"))
+	mustNoErr(t, os.Chmod(closed, 0), "close the directory above")
+	t.Cleanup(func() { _ = os.Chmod(closed, 0o700) })
+
+	l := NewLogger()
+	c := DefaultConfig() // directory ./log
+	c.EnableConsole = false
+	c.EnableFile = true
+	mustNoErr(t, l.ApplyConfig(c), "ApplyConfig")
+	mustNoErr(t, l.Start(), "Start")
+	t.Cleanup(func() { _ = l.Shutdown() })
+	equal(t, l.GetConfig().Directory, c.Directory, "directory in force")
+	l.Info("written")
+	mustNoErr(t, l.Flush(time.Second), "Flush")
+	contains(t, readLog(t, "log"), "written", "record under the working directory")
+}
