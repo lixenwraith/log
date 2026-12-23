@@ -196,3 +196,11 @@ func countLogFiles(tb testing.TB, dir string) int {
 	}
 	return n
 }
+
+// ownQueue gives an unstarted logger a queue: the test is its processor
+func ownQueue(l *Logger, limit int64) *queue {
+	r := &run{queue: newQueue(limit), done: make(chan struct{})}
+	close(r.done)
+	l.state.run.Store(r)
+	return r.queue
+}

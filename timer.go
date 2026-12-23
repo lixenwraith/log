@@ -8,10 +8,15 @@ func (l *Logger) setupProcessingTimers() *TimerSet {
 	timers := &TimerSet{}
 	c := l.getConfig()
 
-	timers.flushTicker = time.NewTicker(time.Duration(c.FlushIntervalMs) * time.Millisecond)
+	timers.flushInterval = time.Duration(c.FlushIntervalMs) * time.Millisecond
+	timers.flushTimer = time.NewTimer(timers.flushInterval)
+	timers.flushTimer.Stop()
 	timers.retentionChan = l.setupRetentionTimer(timers)
 	timers.diskInterval = time.Duration(c.DiskCheckIntervalMs) * time.Millisecond
-	timers.diskCheckTicker = time.NewTicker(timers.diskInterval)
+	if c.EnableFile { // a console alone has no limits to check
+		timers.diskCheckTicker = time.NewTicker(timers.diskInterval)
+		timers.diskCheckChan = timers.diskCheckTicker.C
+	}
 	timers.heartbeatChan = l.setupHeartbeatTimer(timers)
 	return timers
 }
@@ -41,7 +46,7 @@ func (l *Logger) setupHeartbeatTimer(timers *TimerSet) <-chan time.Time {
 }
 
 func (l *Logger) stopProcessingTimers(timers *TimerSet) {
-	timers.flushTicker.Stop()
+	timers.flushTimer.Stop()
 	if timers.diskCheckTicker != nil {
 		timers.diskCheckTicker.Stop()
 	}

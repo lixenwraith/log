@@ -2,67 +2,69 @@ package log
 
 import (
 	"io"
-	"os"
 	"time"
 
 	"github.com/lixenwraith/log/formatter"
 )
 
+const (
+	// A batch is written at this size though more records wait: a longer write
+	// costs hardly less a byte, and the count bounds what tiny records take
+	batchBytes   = 32 << 10
+	batchRecords = 512
+	// The records after which the processor looks at its timers and requests are
+	// a batch's at most, or these few with a console, which may be slow
+	consoleRecords = 4
+)
+
 // processLogs is the main log processing loop running in a separate goroutine.
-// Exits on stop, draining buffered records first. No panic recovery: a fault
+// Exits on stop, draining queued records first. No panic recovery: a fault
 // here is fatal by design and is surfaced by the host's spawner.
-func (l *Logger) processLogs(ch <-chan logRecord, stop <-chan struct{}, done chan<- struct{}, flush <-chan flushRequest) {
+func (l *Logger) processLogs(r *run) {
 	defer func() {
+		// After a fault nobody takes what is queued: it is dropped, as is what
+		// comes later. Closed and empty, the ring has no producer left.
+		r.close()
+		for r.head.Load() != r.end() {
+			r.free(r.take())
+			l.handleFailedSend()
+		}
+		r.ring = nil
+		r.spares.Store(nil)
+		l.dir, l.batch, l.names = dirUsage{}, batch{}, nil
 		l.state.ProcessorExited.Store(true)
-		close(done)
+		close(r.done)
 	}()
 
 	timers := l.setupProcessingTimers()
 	defer l.stopProcessingTimers(timers)
 
+	l.load.since = time.Now()
 	l.performDiskCheck()
 	l.handleHeartbeat() // the first set at once, not a tick later
 
-	// Adaptive disk check state
-	var bytesSinceLastCheck int64 = 0
-	var lastCheckTime = time.Now()
-	var logsSinceLastCheck int64 = 0
-
 	for {
+		l.armFlush(timers)
+		r.rest()
 		select {
-		case <-stop:
-			l.checkLogPath(time.Now(), true)
-			l.drain(ch)
+		case <-r.stop:
+			l.checkLogPath(time.Now())
+			l.processRecords(r.queue, true)
 			l.processorErr = l.performSync()
 			return
 
-		case record := <-ch:
-			bytesWritten := l.processLogRecord(record)
-			if bytesWritten > 0 {
-				bytesSinceLastCheck += bytesWritten
-				logsSinceLastCheck++
-				if bytesSinceLastCheck > reactiveCheckThresholdBytes {
-					if l.performDiskCheck() {
-						bytesSinceLastCheck = 0
-						logsSinceLastCheck = 0
-						lastCheckTime = time.Now()
-					}
-				}
-			}
+		case <-r.wake:
+			l.processRecords(r.queue, false)
 
-		case <-timers.flushTicker.C:
+		case <-timers.flushTimer.C:
+			timers.flushArmed = false
 			l.handleFlushTick()
 
-		case <-timers.diskCheckTicker.C:
-			if l.performDiskCheck() {
-				l.adjustDiskCheckInterval(timers, lastCheckTime, logsSinceLastCheck)
-				bytesSinceLastCheck = 0
-				logsSinceLastCheck = 0
-				lastCheckTime = time.Now()
-			}
+		case <-timers.diskCheckChan:
+			l.handleDiskTick(r.queue, timers)
 
-		case request := <-flush:
-			l.handleFlushRequest(ch, request)
+		case request := <-r.flush:
+			l.handleFlushRequest(r.queue, request)
 
 		case <-timers.retentionChan:
 			l.handleRetentionCheck()
@@ -73,142 +75,287 @@ func (l *Logger) processLogs(ch <-chan logRecord, stop <-chan struct{}, done cha
 	}
 }
 
-// drain processes every buffered record without blocking
-func (l *Logger) drain(ch <-chan logRecord) {
-	// A snapshot bounds the flush work even while producers keep the queue full.
-	// Stop has already joined producers, so this also drains its entire queue.
-	for range len(ch) {
-		l.processLogRecord(<-ch)
+// processRecords processes records in batches: with all, every one queued when
+// it is called, waiting for a producer that has claimed a place and is about to
+// store its record; without, a turn's worth at most, one write to the file, and
+// such a record is left to its producer's token. So producers that keep the
+// queue full hold up neither a Flush nor a timer.
+func (l *Logger) processRecords(q *queue, all bool) {
+	end, wrote := q.end(), l.dir.wrote
+	if !all {
+		turn := uint64(batchRecords)
+		if l.getConfig().EnableConsole {
+			turn = consoleRecords
+		}
+		end = min(end, q.head.Load()+turn)
+	}
+	for q.head.Load() != end && (all || l.dir.wrote == wrote) {
+		r := q.next()
+		if r == nil {
+			if !all {
+				break
+			}
+			r = q.take()
+		}
+		l.processLogRecord(r)
+		q.free(r)
+	}
+	l.writeBatch()
+	if cap(l.batch.buf) > 4*batchBytes {
+		l.batch.buf = nil // a rare large record's is not held
 	}
 }
 
 // handleFlushRequest also reattaches a replaced log path before draining, so a
 // Flush is a deterministic point to follow an external rotation
-func (l *Logger) handleFlushRequest(ch <-chan logRecord, request flushRequest) {
-	l.checkLogPath(time.Now(), true)
-	l.drain(ch)
+func (l *Logger) handleFlushRequest(q *queue, request flushRequest) {
+	l.checkLogPath(time.Now())
+	l.processRecords(q, true)
 	request.done <- l.performSync()
 }
 
-// processLogRecord handles individual log records and returns bytes written
-func (l *Logger) processLogRecord(record logRecord) int64 {
+// processLogRecord formats a record, writes it to the console, and adds it to
+// the batch that writeBatch writes to the file
+func (l *Logger) processLogRecord(record *logRecord) {
 	c := l.getConfig()
-	enableFile := c.EnableFile
-
 	// Follow the log path when the file was replaced, removed or resized. Before
 	// the disk gate: removing the file is how an operator frees the space.
-	now := record.TimeStamp
-	if now.IsZero() {
-		now = time.Now()
+	if c.EnableFile && record.TimeStamp.Sub(l.watch.checkedAt) >= pathCheckInterval {
+		l.writeBatch()
+		l.checkLogPath(record.TimeStamp)
 	}
-	checked := enableFile && l.checkLogPath(now, false)
 	// A low disk stops the file alone: the console still gets the record, and
 	// with it the notice that the disk is low
-	diskLow := enableFile && !l.state.DiskStatusOK.Load()
-	if diskLow && !c.EnableConsole {
+	toFile := c.EnableFile && l.state.DiskStatusOK.Load()
+	if c.EnableFile && !toFile && !c.EnableConsole {
 		l.handleFailedSend()
-		return 0
+		return
 	}
 
+	// The host's own code, a writer or a value's method, may stall or end the
+	// process: the records before this one are written ahead of it
+	b := &l.batch
+	if len(b.marks) > 0 && (c.EnableConsole || callsHost(record.Args)) {
+		l.writeBatch()
+	}
+	if b.buf == nil {
+		b.buf = make([]byte, 0, 1024) // a record's worth at once, not in steps
+	}
+	start := len(b.buf)
 	f := l.formatter.Load().(*formatter.Formatter)
-	formattedData := f.FormatCtx(
+	b.buf = f.AppendFormatCtx(
+		b.buf,
 		record.Ctx,
 		record.Flags,
 		record.TimeStamp,
 		record.Level,
-		record.Trace,
+		l.traceNames(record.pcs),
 		record.Args,
 	)
-	formattedDataLen := int64(len(formattedData))
-
-	var consoleErr error
-	if c.EnableConsole {
-		if target, _ := l.state.StdoutWriter.Load().(*sink); target != nil {
-			writer := target.w
-			if c.ConsoleTarget == "split" && record.Level >= LevelWarn {
-				writer = target.warn
-			}
-			n, err := writer.Write(formattedData)
-			if err == nil && n != len(formattedData) {
-				err = io.ErrShortWrite
-			}
-			consoleErr = err
-			if err != nil {
-				l.internalLog("failed to write to console: %v\n", err)
-			}
-		}
+	failed := c.EnableConsole && !l.writeConsole(c, record.Level, b.buf[start:])
+	if toFile {
+		start, toFile = l.makeRoom(c, start, record.TimeStamp)
 	}
 
-	if !enableFile {
-		if consoleErr != nil {
-			l.handleFailedSend()
-			return 0
+	switch {
+	case toFile:
+		b.marks = append(b.marks, mark{
+			start: start, end: len(b.buf),
+			line: record.Flags&FlagRaw == 0, counted: !record.heartbeat, failed: failed,
+		})
+		if len(b.buf) >= batchBytes || len(b.marks) >= batchRecords {
+			l.writeBatch()
 		}
-		if !record.heartbeat {
-			l.state.TotalLogsProcessed.Add(1)
-		}
-		return formattedDataLen
-	}
-	if diskLow {
+		return
+	case c.EnableFile || failed:
 		l.handleFailedSend()
-		return 0
-	}
-
-	// Rotation is decided on the size read from the file, which an external
-	// edit makes stale, and never empties an empty file. A failed rotation is
-	// tried again after rotateRetryInterval, reported when its error is new.
-	open, _ := l.state.CurrentFile.Load().(*os.File)
-	maxSize := c.MaxSizeKB * sizeMultiplier
-	over := func() bool {
-		size := l.state.CurrentSize.Load()
-		return maxSize > 0 && size > 0 && size+formattedDataLen > maxSize
-	}
-	if w := &l.watch; (open == nil || over()) && !now.Before(w.retryAt) {
-		if open != nil && !checked {
-			l.checkLogPath(now, true)
-			open, _ = l.state.CurrentFile.Load().(*os.File)
-		}
-		if open == nil || over() {
-			err := l.rotateLogFile()
-			if err == nil {
-				w.failed = ""
-			} else if w.retryAt = now.Add(rotateRetryInterval); err.Error() != w.failed {
-				w.failed = err.Error()
-				l.internalLog("failed to rotate log file, trying again: %v\n", err)
-			}
-		}
-	}
-
-	file, _ := l.state.CurrentFile.Load().(*os.File)
-	if file == nil {
-		l.handleFailedSend()
-		return 0
-	}
-	n, err := file.Write(formattedData)
-	if n > 0 {
-		l.watch.unsynced = true
-	}
-	l.state.CurrentSize.Add(int64(n))
-	if err != nil {
-		l.internalLog("failed to write to log file: %v\n", err)
-		l.handleFailedSend()
-		l.performDiskCheck()
-		return 0
-	}
-	if l.watch.counted != file {
-		l.watch.counted, l.watch.records = file, 0
-	}
-	l.watch.records++
-	if consoleErr != nil {
-		l.handleFailedSend()
-	} else if !record.heartbeat {
+	case !record.heartbeat:
 		l.state.TotalLogsProcessed.Add(1)
 	}
-	return int64(n)
+	b.buf = b.buf[:start]
 }
 
-// handleFlushTick syncs a file written since its last successful sync, so an
-// idle logger makes no fsync calls
+// callsHost reports whether formatting args may call a method of the host's
+func callsHost(args []any) bool {
+	for _, arg := range args {
+		switch arg.(type) {
+		case nil, string, []byte, bool, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, uintptr,
+			float32, float64, time.Time, time.Duration:
+		default:
+			return true
+		}
+	}
+	return false
+}
+
+// writeConsole writes one record to the console and reports whether it took it
+func (l *Logger) writeConsole(c *Config, level int64, record []byte) bool {
+	target, _ := l.state.StdoutWriter.Load().(*sink)
+	if target == nil {
+		return true
+	}
+	writer := target.w
+	if c.ConsoleTarget == "split" && level >= LevelWarn {
+		writer = target.warn
+	}
+	n, err := writer.Write(record)
+	if err == nil && n != len(record) {
+		err = io.ErrShortWrite
+	}
+	if err != nil {
+		l.internalLog("failed to write to console: %v\n", err)
+	}
+	return err == nil
+}
+
+// makeRoom rotates the file when the record at start, the last of the batch and
+// stamped at, would take it past its size; the records before it are written
+// first. It returns where the record starts now, and whether there is a file
+// for it.
+func (l *Logger) makeRoom(c *Config, start int, at time.Time) (int, bool) {
+	b, w := &l.batch, &l.watch
+	maxSize := c.MaxSizeKB * sizeMultiplier
+	// Decided on the size read from the file, which an external edit makes
+	// stale; an empty file is never rotated
+	fits := func() bool {
+		size := l.state.CurrentSize.Load()
+		return maxSize <= 0 || size+int64(start) == 0 || size+int64(len(b.buf)) <= maxSize
+	}
+	file := l.openFile()
+	if file != nil && fits() {
+		return start, true
+	}
+	// A failed rotation is tried again after rotateRetryInterval
+	if time.Now().Before(w.retryAt) {
+		return start, file != nil
+	}
+
+	if start > 0 {
+		record := b.buf[start:]
+		b.buf = b.buf[:start]
+		l.writeBatch()
+		b.buf, start = append(b.buf, record...), 0
+	}
+	if l.openFile() != nil {
+		l.checkLogPath(at)
+	}
+	if l.openFile() == nil || !fits() {
+		// Reported when its error is new
+		if err := l.rotateLogFile(); err == nil {
+			w.failed = ""
+		} else if w.retryAt = time.Now().Add(rotateRetryInterval); err.Error() != w.failed {
+			w.failed = err.Error()
+			l.internalLog("failed to rotate log file, trying again: %v\n", err)
+		}
+	}
+	return start, l.openFile() != nil
+}
+
+// writeBatch writes the batch to the file and counts its records. What a failed
+// write leaves is tried once more after a disk check, which may make room for
+// it: records still not whole in the file are dropped.
+func (l *Logger) writeBatch() {
+	buf, marks, w := l.batch.buf, l.batch.marks, &l.watch
+	at := 0 // the next byte of buf to write
+	if len(marks) == 0 {
+		return
+	}
+	// Emptied first: whatever faults below, no record is written twice
+	l.batch = batch{buf: buf[:0], marks: marks[:0]}
+
+	defer func() { // also where the host's error handler faults
+		w.torn = w.torn || len(marks) > 0 && at > marks[0].start
+		for range marks {
+			l.handleFailedSend()
+		}
+	}()
+	for try := 0; try < 2 && len(marks) > 0; try++ {
+		file := l.openFile()
+		if file == nil {
+			break
+		}
+		if w.counted != file { // another one, where a record torn in the last starts over
+			w.counted, w.records, w.torn = file, 0, endsTorn(file)
+			at = marks[0].start
+		} else if w.torn || at > marks[0].start {
+			// Emptied since, as an operator makes room: no line is left to end or go on with
+			if info, err := file.Stat(); err == nil && info.Size() == 0 {
+				w.torn, at = false, marks[0].start
+			}
+		}
+		out, ended := buf[at:], w.torn && marks[0].line
+		if ended { // the torn line, in the same write; a frame of Write's gets no byte
+			out = append([]byte{'\n'}, out...)
+		}
+		n, err := file.Write(out)
+		at += n
+		if n > 0 {
+			w.torn = false
+			if ended {
+				at--
+			}
+		}
+		marks = l.countWritten(n, marks, at)
+		if err == nil || try > 0 { // told and looked at once
+			break
+		}
+		l.internalLog("failed to write to log file: %v\n", err)
+		l.performDiskCheck()
+	}
+	if l.load.bytes > reactiveCheckThresholdBytes {
+		l.performDiskCheck()
+	}
+}
+
+// countWritten accounts for n bytes written, up to byte at of the batch, and
+// returns the marks of the records not yet whole in the file
+func (l *Logger) countWritten(n int, marks []mark, at int) []mark {
+	w := &l.watch
+	if n > 0 {
+		w.unsynced = true
+	}
+	l.state.CurrentSize.Add(int64(n))
+	l.load.bytes += int64(n)
+	l.dir.wrote += int64(n)
+
+	var processed uint64
+	for len(marks) > 0 && marks[0].end <= at {
+		w.records++
+		l.load.records++
+		if marks[0].failed {
+			l.handleFailedSend()
+		} else if marks[0].counted {
+			processed++
+		}
+		marks = marks[1:]
+	}
+	l.state.TotalLogsProcessed.Add(processed)
+	return marks
+}
+
+// armFlush starts the flush interval once a write waits for its periodic sync,
+// so that an idle logger runs no timer
+func (l *Logger) armFlush(timers *TimerSet) {
+	if !timers.flushArmed && l.watch.unsynced && l.getConfig().EnablePeriodicSync {
+		timers.flushArmed = true
+		timers.flushTimer.Reset(timers.flushInterval)
+	}
+}
+
+// handleDiskTick checks the limits, and lets go of what logging took where
+// nothing was written since the last check: the buffer and the spare records
+func (l *Logger) handleDiskTick(q *queue, timers *TimerSet) {
+	load := l.load
+	if l.performDiskCheck() {
+		l.adjustDiskCheckInterval(timers, load.since, load.records)
+	}
+	if load.records == 0 {
+		l.batch = batch{}
+		q.dropSpares()
+	}
+}
+
+// handleFlushTick syncs a file written since its last successful sync
 func (l *Logger) handleFlushTick() {
 	if !l.watch.unsynced || !l.getConfig().EnablePeriodicSync {
 		return

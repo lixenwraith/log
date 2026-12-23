@@ -136,6 +136,7 @@ func TestErrorRecovery(t *testing.T) {
 
 	t.Run("disk full", func(t *testing.T) {
 		logger, _ := newTestLogger(t)
+		mustNoErr(t, logger.Stop(5*time.Second), "Stop") // the test runs the check, not the processor beside it
 
 		cfg := logger.GetConfig()
 		cfg.MinDiskFreeKB = 1 << 40 // unsatisfiable free-space requirement
@@ -143,6 +144,7 @@ func TestErrorRecovery(t *testing.T) {
 
 		isFalse(t, logger.performDiskCheck(), "performDiskCheck under simulated disk full")
 		isFalse(t, logger.state.DiskStatusOK.Load(), "DiskStatusOK")
+		mustNoErr(t, logger.Start(), "Start")
 
 		preDropped := logger.state.DroppedLogs.Load()
 		logger.Info("this log entry should be dropped")
@@ -153,6 +155,7 @@ func TestErrorRecovery(t *testing.T) {
 		})
 
 		// Recovery: restoring the threshold must clear the failure state
+		mustNoErr(t, logger.Stop(5*time.Second), "Stop")
 		cfg = logger.GetConfig()
 		cfg.MinDiskFreeKB = 0
 		mustNoErr(t, logger.ApplyConfig(cfg), "ApplyConfig recovery")

@@ -82,8 +82,8 @@ func TestFmtErrorf(t *testing.T) {
 	equal(t, strings.Count(err.Error(), "log: "), 1, "prefix occurrences")
 }
 
-// TestGetTrace verifies depth bounds and caller-to-callee ordering.
-func TestGetTrace(t *testing.T) {
+// TestTraceDepth verifies depth bounds and the separator between frames.
+func TestTraceDepth(t *testing.T) {
 	tests := []struct {
 		name  string
 		depth int64
@@ -109,14 +109,7 @@ func TestGetTrace(t *testing.T) {
 			if s == "" {
 				t.Fatal("depth 3 must produce a trace")
 			}
-			if s != "(unknown)" {
-				contains(t, s, "->", "multi-frame separator")
-				// Frames are reversed into caller -> callee order
-				parts := strings.Split(s, " -> ")
-				if len(parts) < 2 {
-					t.Errorf("expected multiple frames, got %q", s)
-				}
-			}
+			contains(t, s, "->", "multi-frame separator")
 		}},
 		{"over limit", 11, func(t *testing.T, s string) {
 			if s != "" {
@@ -127,24 +120,24 @@ func TestGetTrace(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			tt.check(t, getTrace(tt.depth, 0))
+			tt.check(t, new(Logger).traceNames(callers(nil, tt.depth, 0)))
 		})
 	}
 }
 
-// TestGetTraceOrdering verifies the deepest caller appears first.
-func TestGetTraceOrdering(t *testing.T) {
+// TestTraceOrdering verifies the deepest caller appears first.
+func TestTraceOrdering(t *testing.T) {
 	var trace string
-	outer := func() { trace = getTrace(3, 0) }
+	outer := func() { trace = new(Logger).traceNames(callers(nil, 3, 0)) }
 	middle := func() { outer() }
 	middle()
 
-	if trace == "" || trace == "(unknown)" {
+	if trace == "" {
 		t.Skip("runtime frames unavailable under current inlining")
 	}
 	first := strings.Split(trace, " -> ")[0]
 	last := strings.Split(trace, " -> ")
-	// The innermost frame is getTrace itself; the caller chain precedes it
+	// The innermost frame is callers itself; the caller chain precedes it
 	if first == last[len(last)-1] {
 		t.Errorf("frames not ordered: %q", trace)
 	}

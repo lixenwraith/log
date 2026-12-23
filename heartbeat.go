@@ -62,18 +62,10 @@ func (l *Logger) logDiskHeartbeat() {
 	currentSizeMB := float64(l.state.CurrentSize.Load()) / bytesPerMB
 	totalSizeMB, fileCount := -1.0, -1 // -1 when the directory cannot be read
 
-	dirSize, err := l.getLogDirSize(c)
-	if err == nil {
-		totalSizeMB = float64(dirSize) / bytesPerMB
+	if size, files, err := l.readLogDir(c); err == nil {
+		totalSizeMB, fileCount = float64(size)/bytesPerMB, files
 	} else {
-		l.internalLog("warning - heartbeat failed to get dir size: %v\n", err)
-	}
-
-	count, err := l.getLogFileCount(c)
-	if err == nil {
-		fileCount = count
-	} else {
-		l.internalLog("warning - heartbeat failed to get file count: %v\n", err)
+		l.internalLog("warning - heartbeat failed to read the log directory: %v\n", err)
 	}
 
 	diskArgs := []any{
@@ -121,13 +113,7 @@ func (l *Logger) writeHeartbeatRecord(level int64, args []any) {
 		return
 	}
 
-	record := logRecord{
-		heartbeat: true,
-		Flags:     FlagDefault | FlagKV,
-		TimeStamp: time.Now(),
-		Level:     level,
-		Args:      args,
-	}
-
+	record := newRecord(FlagDefault|FlagKV, level, args)
+	record.heartbeat = true
 	l.sendLogRecord(record)
 }

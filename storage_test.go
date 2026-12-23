@@ -113,6 +113,31 @@ func TestDiskSpaceManagement(t *testing.T) {
 	equal(t, entries[0].Name(), "log.log", "surviving file")
 }
 
+// Between two readings of the directory the total is a guess: what was read and
+// what this logger wrote since. A quarter of the room left by the first asks for
+// another, which sees what others wrote, and files are deleted on a reading alone.
+func TestDirectoryIsReadAgainBeforeTheTotalIsPassed(t *testing.T) {
+	logger, tmpDir := newTestLogger(t)
+	mustNoErr(t, logger.Stop(5*time.Second), "Stop") // the test runs the check, not the processor beside it
+	mustNoErr(t, logger.ApplyConfigString("max_size_kb=1", "max_total_size_kb=1", "min_disk_free_kb=0"), "ApplyConfigString")
+	write := func(name string, size int) {
+		mustNoErr(t, os.WriteFile(filepath.Join(tmpDir, name), make([]byte, size), 0600), name)
+	}
+	check := func(wrote, size int64, deleted uint64, ctx string) {
+		t.Helper()
+		logger.dir.wrote += wrote
+		isTrue(t, logger.performDiskCheck(), ctx)
+		equal(t, logger.dir.size, size, ctx+": last reading, less what was deleted")
+		equal(t, logger.state.TotalDeletions.Load(), deleted, ctx+": deletions")
+	}
+	write("log_260101_000000.log", 600)
+	check(0, 600, 0, "first check")
+	write("log_260102_000000.log", 500) // another logger of the scope, unseen yet
+	check(99, 600, 0, "under a quarter of the 400 bytes left")
+	check(1, 500, 1, "a quarter written")
+	check(900, 500, 1, "a guess over the total, a reading under it")
+}
+
 // TestCleanOldLogsInsufficient verifies the error path when nothing can be freed.
 func TestCleanOldLogsInsufficient(t *testing.T) {
 	logger, _ := newTestLogger(t)
@@ -170,8 +195,8 @@ func TestRetentionDisabled(t *testing.T) {
 	}
 }
 
-// TestLogDirAccounting verifies the size and count helpers take every file
-// with the extension under the extension scope.
+// TestLogDirAccounting verifies the directory reading takes every file with
+// the extension under the extension scope.
 func TestLogDirAccounting(t *testing.T) {
 	logger, tmpDir := newTestLogger(t)
 
@@ -180,28 +205,22 @@ func TestLogDirAccounting(t *testing.T) {
 		path := filepath.Join(tmpDir, fmt.Sprintf("other_%d.log", i))
 		mustNoErr(t, os.WriteFile(path, []byte(strings.Repeat("z", size)), 0644), "WriteFile")
 	}
-	// Non-matching extension must be excluded from both helpers
+	// Non-matching extension must be excluded
 	mustNoErr(t, os.WriteFile(filepath.Join(tmpDir, "notes.txt"), []byte("ignored"), 0644), "WriteFile txt")
 
 	c := logger.GetConfig()
 	c.CleanupScope = "extension"
-	dirSize, err := logger.getLogDirSize(c)
-	mustNoErr(t, err, "getLogDirSize")
+	dirSize, count, err := logger.readLogDir(c)
+	mustNoErr(t, err, "readLogDir")
 	// The active file is present but empty
-	equal(t, dirSize, int64(files*size), "getLogDirSize")
-
-	count, err := logger.getLogFileCount(c)
-	mustNoErr(t, err, "getLogFileCount")
-	equal(t, count, files+1, "getLogFileCount")
+	equal(t, dirSize, int64(files*size), "size")
+	equal(t, count, files+1, "count")
 
 	// Missing directories are not an error condition
 	c.Directory = filepath.Join(tmpDir, "absent")
-	dirSize, err = logger.getLogDirSize(c)
-	mustNoErr(t, err, "getLogDirSize on missing dir")
+	dirSize, count, err = logger.readLogDir(c)
+	mustNoErr(t, err, "readLogDir on missing dir")
 	equal(t, dirSize, int64(0), "size of missing dir")
-
-	count, err = logger.getLogFileCount(c)
-	mustNoErr(t, err, "getLogFileCount on missing dir")
 	equal(t, count, 0, "count of missing dir")
 }
 
@@ -263,7 +282,7 @@ func TestOwnScopeSparesOtherFiles(t *testing.T) {
 		write(name)
 	}
 
-	size, err := l.getLogDirSize(c)
+	size, _, err := l.readLogDir(c)
 	mustNoErr(t, err, "size")
 	equal(t, size, int64(10*len(own)), "size counts the empty active file and the archives")
 	mustNoErr(t, l.cleanExpiredLogs(old), "retention")
@@ -302,7 +321,7 @@ func TestPrefixScopeTakesEarlierRuns(t *testing.T) {
 	write(earlier...)
 	write(others...)
 
-	size, err := l.getLogDirSize(l.getConfig())
+	size, _, err := l.readLogDir(l.getConfig())
 	mustNoErr(t, err, "size")
 	equal(t, size, int64(10*len(earlier)), "size counts the empty active file and the earlier runs")
 	mustNoErr(t, l.cleanExpiredLogs(old), "retention")
@@ -330,11 +349,9 @@ func TestOwnScopeWithADottedNameAndNoExtension(t *testing.T) {
 	for _, name := range []string{"server.log_260102_030405", "server.log.bak", "LICENSE", "other.txt"} {
 		mustNoErr(t, os.WriteFile(filepath.Join(c.Directory, name), []byte("123"), 0600), name)
 	}
-	size, err := l.getLogDirSize(c)
-	mustNoErr(t, err, "size")
+	size, count, err := l.readLogDir(c)
+	mustNoErr(t, err, "readLogDir")
 	equal(t, size, int64(3), "the archive, beside the empty active file")
-	count, err := l.getLogFileCount(c)
-	mustNoErr(t, err, "count")
 	equal(t, count, 2, "the active file and its archive")
 	_, err = l.cleanOldLogs(3)
 	mustNoErr(t, err, "cleanup")
@@ -401,7 +418,7 @@ func TestFollowsReplacedLogFile(t *testing.T) {
 	data, err := os.ReadFile(path)
 	mustNoErr(t, err, "read")
 	replaceFile(t, path, string(data)+"NOTE by user\n")
-	time.Sleep(fileCheckInterval + 5*time.Millisecond) // the next record is due a check
+	time.Sleep(pathCheckInterval) // the next record is due a check
 	logProcessed(t, l, "after")
 	data, err = os.ReadFile(path)
 	mustNoErr(t, err, "read")
@@ -469,6 +486,85 @@ func TestFailedRotationIsTriedAgain(t *testing.T) {
 	mustNoErr(t, err, "read")
 	isTrue(t, strings.Contains(string(data), "after"), "record written once the path opens")
 	equal(t, l.Dropped(), uint64(1), "dropped")
+}
+
+// A file that could not be renamed is written on by another handle: what was
+// known of it stays, so a line torn before is ended and its records are counted
+func TestFailedRenameKeepsWhatIsKnownOfTheFile(t *testing.T) {
+	l := NewLogger()
+	l.SetErrorHandler(func(string) {})
+	c := DefaultConfig()
+	c.EnableConsole, c.EnableFile, c.Directory = false, true, t.TempDir()
+	c.Name = strings.Repeat("n", 245) // its archive's name is too long for a file
+	c.MaxSizeKB, c.MaxTotalSizeKB, c.MinDiskFreeKB = 1, 0, 0
+	mustNoErr(t, l.ApplyConfig(c), "ApplyConfig") // not started: the test is the processor
+	defer l.Shutdown()
+	q := ownQueue(l, 1)
+	first, second := strings.Repeat("a", 600), strings.Repeat("b", 600)
+	l.sendLogRecord(newRecord(0, LevelInfo, []any{first}))
+	l.processRecords(q, true)
+	_, err := l.openFile().Write([]byte("torn"))
+	mustNoErr(t, err, "fragment")
+	l.watch.torn = true // as a write cut short leaves it
+
+	l.sendLogRecord(newRecord(0, LevelInfo, []any{second})) // over the size
+	l.processRecords(q, true)
+	data, err := os.ReadFile(filepath.Join(c.Directory, logFileName(c)))
+	mustNoErr(t, err, "read")
+	equal(t, string(data), first+"\ntorn\n"+second+"\n", "file after the failed rotation")
+	equal(t, l.watch.records, uint64(2), "records of the file")
+}
+
+// A rotation puts off no path check of the records behind it, however long they
+// waited: a file moved away is followed as soon after it as at any time
+func TestRotationKeepsToTheRecordsTime(t *testing.T) {
+	l := NewLogger()
+	c := DefaultConfig()
+	c.EnableConsole, c.EnableFile, c.Directory = false, true, t.TempDir()
+	c.MaxSizeKB = 1
+	mustNoErr(t, l.ApplyConfig(c), "ApplyConfig") // not started: the test is the processor
+	defer l.Shutdown()
+	q := ownQueue(l, 1)
+	stamp := time.Now().Add(-time.Minute) // as behind a long queue
+	log := func(text string) {
+		record := newRecord(0, LevelInfo, []any{text})
+		record.TimeStamp = stamp
+		l.sendLogRecord(record)
+		l.processRecords(q, true)
+	}
+	log(strings.Repeat("a", 600))
+	log(strings.Repeat("b", 600))
+	equal(t, l.state.TotalRotations.Load(), uint64(1), "rotations")
+	path := filepath.Join(c.Directory, "log.log")
+	mustNoErr(t, os.Rename(path, path+".1"), "mv")
+	stamp = stamp.Add(pathCheckInterval)
+	log("after")
+	equal(t, readLog(t, c.Directory), "after\n", "the path's new file")
+}
+
+// A line without its newline, as a process killed during a write leaves it, is
+// ended before the first record, once; what Write writes is joined to it
+func TestUnfinishedLineIsEndedBeforeARecord(t *testing.T) {
+	for file, want := range map[string]string{
+		"":             "one\ntwo\n",
+		"whole\n":      "whole\none\ntwo\n",
+		"whole\ntorn":  "whole\ntorn\none\ntwo\n",
+		"frame, begun": "frame, begun and ended\none\ntwo\n",
+	} {
+		l := NewLogger()
+		c := DefaultConfig()
+		c.EnableConsole, c.EnableFile, c.Directory = false, true, t.TempDir()
+		mustNoErr(t, os.WriteFile(filepath.Join(c.Directory, "log.log"), []byte(file), 0600), "earlier run")
+		mustNoErr(t, l.ApplyConfig(c), "ApplyConfig")
+		mustNoErr(t, l.Start(), "Start")
+		if strings.HasPrefix(file, "frame") {
+			l.Write(" and ended\n")
+		}
+		logFlush(t, l, "one")
+		logFlush(t, l, "two")
+		mustNoErr(t, l.Shutdown(5*time.Second), "Shutdown")
+		equal(t, readLog(t, c.Directory), want, "log")
+	}
 }
 
 // A record larger than the size limit, written into an empty file, leaves no
@@ -621,7 +717,7 @@ func TestFollowsRemovedLogFileWhileDiskLow(t *testing.T) {
 	logFlush(t, l, "before")
 	l.state.DiskStatusOK.Store(false) // as when min_disk_free_kb is not met
 	mustNoErr(t, os.Remove(path), "rm")
-	time.Sleep(fileCheckInterval + 5*time.Millisecond)
+	time.Sleep(pathCheckInterval)
 	l.Info("dropped")
 	mustEventually(t, time.Second, "path recreated", func() bool { return l.state.TotalReopens.Load() == 1 })
 	_, err := os.Stat(path)

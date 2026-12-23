@@ -16,7 +16,7 @@ func (l *Logger) performSync() error {
 	if !l.getConfig().EnableFile {
 		return nil
 	}
-	if file, _ := l.state.CurrentFile.Load().(*os.File); file != nil {
+	if file := l.openFile(); file != nil {
 		if err := file.Sync(); err != nil {
 			return fmtErrorf("failed to sync log file '%s': %w", file.Name(), err)
 		}
@@ -26,23 +26,35 @@ func (l *Logger) performSync() error {
 	return fmtErrorf("file output enabled without an open log file")
 }
 
+// openFile returns the file being written, nil when there is none
+func (l *Logger) openFile() *os.File {
+	file, _ := l.state.CurrentFile.Load().(*os.File)
+	return file
+}
+
 // performDiskCheck cleans old logs until the size and free-space limits are
 // met, and reports whether they are: while not, records skip the file
 func (l *Logger) performDiskCheck() bool {
-	c := l.getConfig()
+	ok := l.meetDiskLimits(l.getConfig())
+	l.state.DiskStatusOK.Store(ok)
+	if ok {
+		l.state.DiskFullLogged.Store(false)
+		l.load = diskLoad{since: time.Now()}
+	}
+	return ok
+}
+
+func (l *Logger) meetDiskLimits(c *Config) bool {
 	dir := c.Directory
 	maxTotal := c.MaxTotalSizeKB * sizeMultiplier
 	minFree := c.MinDiskFreeKB * sizeMultiplier
 	if !c.EnableFile || maxTotal <= 0 && minFree <= 0 {
-		l.state.DiskFullLogged.Store(false)
-		l.state.DiskStatusOK.Store(true)
 		return true
 	}
 
 	freeSpace, err := l.getDiskFreeSpace(dir)
 	if err != nil {
 		l.internalLog("warning - failed to check free disk space for '%s': %v\n", dir, err)
-		l.state.DiskStatusOK.Store(false)
 		return false
 	}
 	spaceToFree := int64(0)
@@ -51,10 +63,9 @@ func (l *Logger) performDiskCheck() bool {
 	}
 	overTotal := false // the total alone asks for the cleanup
 	if maxTotal > 0 {
-		dirSize, err := l.getLogDirSize(c)
+		dirSize, err := l.currentDirSize(c, maxTotal)
 		if err != nil {
 			l.internalLog("warning - failed to check log directory size for '%s': %v\n", dir, err)
-			l.state.DiskStatusOK.Store(false)
 			return false
 		}
 		if over := dirSize - maxTotal; over > 0 {
@@ -62,76 +73,84 @@ func (l *Logger) performDiskCheck() bool {
 			spaceToFree = max(spaceToFree, over)
 		}
 	}
-
-	if spaceToFree > 0 {
-		freed, err := l.cleanOldLogs(spaceToFree)
-		// Over the total with no archive left, the active file alone exceeds
-		// it: one record larger than the total, or a total lowered under the
-		// file. Rotated, it is an archive the cleanup takes; kept, it would
-		// stop every record for good. What it held is lost, and counted.
-		if size := l.state.CurrentSize.Load(); err != nil && overTotal && size > 0 {
-			var lost uint64
-			if file, _ := l.state.CurrentFile.Load().(*os.File); file == l.watch.counted {
-				lost = l.watch.records
-			}
-			if l.rotateLogFile() == nil {
-				// Every other file was taken or refused above: what is freed now is the rotated one
-				var took int64
-				if took, err = l.cleanOldLogs(spaceToFree - freed); took > 0 {
-					l.internalLog("active log file rotated and deleted to meet max_total_size_kb: %d bytes, %d records of this run\n", size, lost)
-					l.state.DroppedLogs.Add(lost)
-					l.state.TotalDroppedLogs.Add(lost)
-				}
-			}
-		}
-		if err != nil {
-			// Once an episode, to the host's handler and, as a record, to the
-			// console: the file, which the low disk stops, could not take it
-			if !l.state.DiskFullLogged.Swap(true) {
-				l.internalLog("log directory full or disk space low, records are dropped: %v\n", err)
-				if c.EnableConsole {
-					l.sendLogRecord(logRecord{
-						Flags: FlagDefault | FlagKV, TimeStamp: time.Now(), Level: LevelError,
-						Args: []any{
-							"msg", "log directory full or disk space low, cleanup failed",
-							"error", strings.TrimPrefix(err.Error(), "log: "),
-						},
-					})
-				}
-			}
-			l.state.DiskStatusOK.Store(false)
-			return false
-		}
-		l.updateEarliestFileTime()
+	if spaceToFree <= 0 {
+		return true
 	}
-	l.state.DiskFullLogged.Store(false)
-	l.state.DiskStatusOK.Store(true)
+
+	freed, err := l.cleanOldLogs(spaceToFree)
+	// Over the total with no archive left, the active file alone exceeds
+	// it: one record larger than the total, or a total lowered under the
+	// file. Rotated, it is an archive the cleanup takes; kept, it would
+	// stop every record for good. What it held is lost, and counted.
+	if size := l.state.CurrentSize.Load(); err != nil && overTotal && size > 0 {
+		var lost uint64
+		if l.openFile() == l.watch.counted {
+			lost = l.watch.records
+		}
+		if l.rotateLogFile() == nil {
+			// Every other file was taken or refused above: what is freed now is the rotated one
+			var took int64
+			if took, err = l.cleanOldLogs(spaceToFree - freed); took > 0 {
+				l.internalLog("active log file rotated and deleted to meet max_total_size_kb: %d bytes, %d records of this run\n", size, lost)
+				l.state.DroppedLogs.Add(lost)
+				l.state.TotalDroppedLogs.Add(lost)
+			}
+		}
+	}
+	if err != nil {
+		// Once an episode, to the host's handler and, as a record, to the
+		// console: the file, which the low disk stops, could not take it
+		if !l.state.DiskFullLogged.Swap(true) {
+			l.internalLog("log directory full or disk space low, records are dropped: %v\n", err)
+			if c.EnableConsole {
+				l.sendLogRecord(newRecord(FlagDefault|FlagKV, LevelError, []any{
+					"msg", "log directory full or disk space low, cleanup failed",
+					"error", strings.TrimPrefix(err.Error(), "log: "),
+				}))
+			}
+		}
+		return false
+	}
+	l.updateEarliestFileTime()
 	return true
 }
 
-// getLogDirSize calculates the total size of the files matchesLogEntry selects
-func (l *Logger) getLogDirSize(c *Config) (int64, error) {
-	dir := c.Directory
-	var size int64
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return 0, nil
+// currentDirSize is what the total limit is held to. The directory is read again
+// once this logger wrote a quarter of the room its last reading left, so that
+// three more of the scope may write as fast, or half the check interval passed.
+// Over the limit is thus always a fresh reading: no file is deleted on a guess.
+func (l *Logger) currentDirSize(c *Config, limit int64) (int64, error) {
+	d := &l.dir
+	interval := time.Duration(c.DiskCheckIntervalMs) * time.Millisecond
+	if d.wrote >= (limit-d.size)/4 || time.Since(d.read) > interval/2 {
+		size, _, err := l.readLogDir(c)
+		if err != nil {
+			return 0, err
 		}
-		return 0, fmtErrorf("failed to read log directory '%s': %w", dir, err)
+		*d = dirUsage{read: time.Now(), size: size}
 	}
+	return d.size + d.wrote, nil
+}
 
+// readLogDir returns the total size and the number of the files
+// matchesLogEntry selects, the active one included
+func (l *Logger) readLogDir(c *Config) (size int64, files int, err error) {
+	entries, err := os.ReadDir(c.Directory)
+	if os.IsNotExist(err) {
+		return 0, 0, nil
+	} else if err != nil {
+		return 0, 0, fmtErrorf("failed to read log directory '%s': %w", c.Directory, err)
+	}
 	for _, entry := range entries {
 		if !matchesLogEntry(entry, c) {
 			continue
 		}
-		info, errInfo := entry.Info()
-		if errInfo != nil {
-			continue
+		files++
+		if info, err := entry.Info(); err == nil {
+			size += info.Size()
 		}
-		size += info.Size()
 	}
-	return size, nil
+	return size, files, nil
 }
 
 // cleanOldLogs removes the oldest log files until required bytes are freed,
@@ -183,12 +202,14 @@ func (l *Logger) cleanOldLogs(required int64) (int64, error) {
 			break
 		}
 		filePath := filepath.Join(dir, log.name)
-		if err := os.Remove(filePath); err != nil {
+		if err := os.Remove(filePath); err == nil {
+			l.state.TotalDeletions.Add(1)
+		} else if !errors.Is(err, fs.ErrNotExist) { // else another logger of the scope freed it
 			l.internalLog("failed to remove old log file '%s': %v\n", filePath, err)
 			continue
 		}
 		freedSpace += log.size
-		l.state.TotalDeletions.Add(1)
+		l.dir.size -= log.size
 	}
 
 	if freedSpace < required {
@@ -197,9 +218,13 @@ func (l *Logger) cleanOldLogs(required int64) (int64, error) {
 	return freedSpace, nil
 }
 
-// updateEarliestFileTime scans the log directory for the oldest log file
+// updateEarliestFileTime scans the log directory for the oldest log file, for
+// retention: without it nothing reads the time, and a rotation costs no scan
 func (l *Logger) updateEarliestFileTime() {
 	c := l.getConfig()
+	if c.RetentionPeriodHrs <= 0 {
+		return
+	}
 	entries, err := os.ReadDir(c.Directory)
 	if err != nil {
 		l.state.EarliestFileTime.Store(time.Time{})
@@ -254,10 +279,10 @@ func (l *Logger) cleanExpiredLogs(oldest time.Time) error {
 		}
 		if info.ModTime().Before(cutoffTime) {
 			filePath := filepath.Join(dir, entry.Name())
-			if err := os.Remove(filePath); err != nil {
-				l.internalLog("failed to remove expired log file '%s': %v\n", filePath, err)
-			} else {
+			if err := os.Remove(filePath); err == nil {
 				l.state.TotalDeletions.Add(1)
+			} else if !errors.Is(err, fs.ErrNotExist) {
+				l.internalLog("failed to remove expired log file '%s': %v\n", filePath, err)
 			}
 		}
 	}
@@ -268,7 +293,7 @@ func (l *Logger) cleanExpiredLogs(oldest time.Time) error {
 // openFileInfo identifies the file being written; cleanup spares it under any
 // name, as it may have been renamed since the last path check
 func (l *Logger) openFileInfo() os.FileInfo {
-	if file, _ := l.state.CurrentFile.Load().(*os.File); file != nil {
+	if file := l.openFile(); file != nil {
 		if info, err := file.Stat(); err == nil {
 			return info
 		}
@@ -349,27 +374,45 @@ func openLogPath(path string, flags int, perm os.FileMode) (*os.File, os.FileInf
 	return file, info, nil
 }
 
-// checkLogPath keeps the processor on its log path. At most once per
-// fileCheckInterval of record time, or when forced, it compares the path with
-// the open file: a path that is gone or names another file (rename-on-save
-// editors, sed -i, rm, mv) is opened afresh. CurrentSize is resynced from the
-// file either way. Reports whether the check ran. Processor goroutine only.
-func (l *Logger) checkLogPath(now time.Time, force bool) bool {
-	w := &l.watch
-	if !force && now.Sub(w.lastCheck) < fileCheckInterval {
+// endsTorn reports whether file, just opened, ends in a line without its
+// newline, as a process killed during a write leaves. The handle that writes
+// does not read, so the path is opened once more; whatever stops that, or
+// another file there by now, answers no.
+func endsTorn(file *os.File) bool {
+	info, err := file.Stat()
+	if err != nil || info.Size() == 0 {
 		return false
 	}
-	w.lastCheck = now
+	reader, err := os.OpenFile(file.Name(), readFlags, 0)
+	if err != nil {
+		return false
+	}
+	defer reader.Close()
+	// Grown meanwhile: another process is in the middle of a write
+	if read, err := reader.Stat(); err != nil || !os.SameFile(info, read) || read.Size() != info.Size() {
+		return false
+	}
+	var last [1]byte
+	_, err = reader.ReadAt(last[:], info.Size()-1)
+	return err == nil && last[0] != '\n'
+}
 
-	file, _ := l.state.CurrentFile.Load().(*os.File)
+// checkLogPath keeps the processor on its log path: a path that is gone or
+// names another file (rename-on-save editors, sed -i, rm, mv) is opened afresh,
+// and CurrentSize is read from the file either way. Processor goroutine only.
+func (l *Logger) checkLogPath(now time.Time) {
+	w := &l.watch
+	w.checkedAt = now
+
+	file := l.openFile()
 	if file == nil {
-		return true
+		return
 	}
 	if w.file != file {
 		info, err := file.Stat()
 		if err != nil {
 			w.file = nil
-			return true // unusable handle: the write reports it
+			return // unusable handle: the write reports it
 		}
 		w.file, w.info, w.path = file, info, l.getStaticLogFilePath()
 	}
@@ -378,10 +421,10 @@ func (l *Logger) checkLogPath(now time.Time, force bool) bool {
 	if err == nil && os.SameFile(pathInfo, w.info) {
 		l.state.CurrentSize.Store(pathInfo.Size())
 		w.warned = false
-		return true
+		return
 	}
 	if errors.Is(err, fs.ErrPermission) {
-		return true // cannot tell: keep the open file
+		return // cannot tell: keep the open file
 	}
 	newFile, info, err := openLogPath(w.path, reopenFlags, os.FileMode(l.getConfig().FileMode))
 	if err != nil {
@@ -389,7 +432,7 @@ func (l *Logger) checkLogPath(now time.Time, force bool) bool {
 			w.warned = true
 			l.internalLog("log path no longer names the open file, not reopened: %v\n", err)
 		}
-		return true
+		return
 	}
 	l.state.CurrentFile.Store(newFile)
 	if err := file.Close(); err != nil {
@@ -398,7 +441,6 @@ func (l *Logger) checkLogPath(now time.Time, force bool) bool {
 	w.file, w.info, w.warned = newFile, info, false
 	l.state.CurrentSize.Store(info.Size())
 	l.state.TotalReopens.Add(1)
-	return true
 }
 
 // rotateLogFile implements the rename-on-rotate strategy: it closes the
@@ -410,7 +452,7 @@ func (l *Logger) rotateLogFile() error {
 	c := l.getConfig()
 	currentPath := l.getStaticLogFilePath()
 
-	currentFile, _ := l.state.CurrentFile.Load().(*os.File)
+	currentFile := l.openFile()
 	if currentFile == nil {
 		// A failed rotation left none: create it
 		newFile, info, err := openLogPath(currentPath, reopenFlags, os.FileMode(c.FileMode))
@@ -446,6 +488,9 @@ func (l *Logger) rotateLogFile() error {
 	}
 	l.state.CurrentFile.Store(newFile)
 	l.state.CurrentSize.Store(info.Size())
+	if renameErr != nil && l.watch.counted == currentFile {
+		l.watch.counted = newFile // the same file: its records and a torn line stay
+	}
 	if le, ok := renameErr.(*os.LinkError); ok {
 		// Without the archive's name, which differs at each try
 		return fmtErrorf("failed to rename log file '%s' to its archive, writing on in it: %w", currentPath, le.Err)
@@ -455,27 +500,6 @@ func (l *Logger) rotateLogFile() error {
 	l.state.TotalRotations.Add(1)
 	l.updateEarliestFileTime()
 	return nil
-}
-
-// getLogFileCount counts the files matchesLogEntry selects
-func (l *Logger) getLogFileCount(c *Config) (int, error) {
-	dir := c.Directory
-	count := 0
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return 0, nil
-		}
-		return -1, fmtErrorf("failed to read log directory '%s': %w", dir, err)
-	}
-
-	for _, entry := range entries {
-		if !matchesLogEntry(entry, c) {
-			continue
-		}
-		count++ // the active file included
-	}
-	return count, nil
 }
 
 // cleanupScopes are the name tests of cleanup_scope: which regular files
