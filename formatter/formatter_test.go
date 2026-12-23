@@ -367,6 +367,22 @@ func TestLevelToString(t *testing.T) {
 	}
 }
 
+// Into a buffer with room, a record of plain values takes no allocation, in any
+// format and zone: a stamp with an offset is longer than one in UTC
+func TestFormattingDoesNotAllocate(t *testing.T) {
+	at := testStamp.In(time.FixedZone("", 5*3600+30*60))
+	args := []any{"msg", "two words", "n", 1234, "b", []byte("bytes of some length, longer than 32"), "at", at, "err", errors.New("some error")}
+	for _, format := range []string{"txt", "json", "raw"} {
+		f := New(sanitizer.New().Policy(sanitizer.PolicyTxt)).Type(format).ContextKeys("tag", "seq")
+		buf := make([]byte, 0, 1024)
+		if n := testing.AllocsPerRun(100, func() {
+			buf = f.AppendFormatCtx(buf[:0], Context{Tag: "c7"}, FlagDefault|FlagKV, at, 0, "caller -> callee", args)
+		}); n != 0 {
+			t.Errorf("%s: %v allocations a record", format, n)
+		}
+	}
+}
+
 func BenchmarkAppendFormat(b *testing.B) {
 	formats := []string{"txt", "json", "raw"}
 	args := []any{"request served", "status", 200, "client_ip", "127.0.0.1"}

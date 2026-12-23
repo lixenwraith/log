@@ -25,11 +25,14 @@ type Logger struct {
 	errHandler    atomic.Pointer[func(string)]
 	consoleW      io.Writer // SetConsoleWriter's writer, under initMu
 	state         State
-	initMu        sync.Mutex   // serializes lifecycle and configuration changes
-	sendMu        sync.RWMutex // joins enqueues before detaching a processor
-	processorErr  error        // written by processor, read only after ProcDone closes
-	watch         fileWatch    // processor goroutine only
-	restarting    bool         // under initMu: applyConfig is restarting the processor
+	initMu        sync.Mutex         // serializes lifecycle and configuration changes
+	processorErr  error              // written by processor, read only after its done closes
+	watch         fileWatch          // processor goroutine only
+	batch         batch              // processor goroutine only
+	load          diskLoad           // processor goroutine only
+	dir           dirUsage           // processor goroutine only
+	names         map[uintptr]string // of the frames traced so far; processor goroutine only
+	restarting    bool               // under initMu: applyConfig is restarting the processor
 }
 
 // levelOff closes the emit gate without touching configuration
@@ -62,9 +65,6 @@ func NewLogger() *Logger {
 	l.state.TotalLogsProcessed.Store(0)
 	l.state.TotalRotations.Store(0)
 	l.state.TotalDeletions.Store(0)
-
-	// Typed nil: a non-blocking send on a nil channel always takes default
-	l.state.ActiveLogChannel.Store((chan logRecord)(nil))
 
 	return l
 }
@@ -158,7 +158,7 @@ func (l *Logger) applyConfig(cfg *Config) error {
 		return fmtErrorf("previous processor is still stopping")
 	}
 
-	currentFile, _ := l.state.CurrentFile.Load().(*os.File)
+	currentFile := l.openFile()
 	needsNewFile := cfg.EnableFile && (!l.state.IsInitialized.Load() || !oldCfg.EnableFile ||
 		!wasStarted && currentFile == nil || l.state.LoggerDisabled.Load() ||
 		oldCfg.Directory != cfg.Directory || oldCfg.Name != cfg.Name || oldCfg.Extension != cfg.Extension)
@@ -197,7 +197,7 @@ func (l *Logger) applyConfig(cfg *Config) error {
 	}
 
 	// Draining may rotate the old file; close the handle the processor left behind.
-	currentFile, _ = l.state.CurrentFile.Load().(*os.File)
+	currentFile = l.openFile()
 	if !cfg.EnableFile || newFile != nil {
 		if currentFile != nil {
 			if err := currentFile.Close(); err != nil {
@@ -225,6 +225,10 @@ func (l *Logger) applyConfig(cfg *Config) error {
 	if needsRestart {
 		return l.startLocked()
 	}
+	// A processor at rest sees a periodic sync turned on without a next record
+	if r := l.state.run.Load(); r != nil && cfg.EnablePeriodicSync && !oldCfg.EnablePeriodicSync {
+		r.signal()
+	}
 	return nil
 }
 
@@ -250,27 +254,25 @@ func (l *Logger) startLocked() error {
 		return fmtErrorf("previous processor is still stopping")
 	}
 
-	ch := make(chan logRecord, l.getConfig().BufferSize)
-	stop, done := make(chan struct{}), make(chan struct{})
-	flush := make(chan flushRequest, 1)
+	r := &run{
+		queue: newQueue(l.getConfig().BufferSize),
+		stop:  make(chan struct{}),
+		done:  make(chan struct{}),
+		flush: make(chan flushRequest, 1),
+	}
 	l.processorErr = nil
 	// The processor checks the limits as it starts, and reports a failure
 	// then as a new episode; a live ApplyConfig keeps the disk state
 	l.state.DiskFullLogged.Store(false)
-	l.sendMu.Lock()
-	l.state.ActiveLogChannel.Store(ch)
-	l.state.ProcStop.Store(stop)
-	l.state.ProcDone.Store(done)
-	l.state.flushRequestChan = flush
 	l.state.ProcessorExited.Store(false)
+	l.state.run.Store(r) // before Started, which Flush reads first
 	l.state.Started.Store(true)
 	l.refreshLevelGate()
-	l.sendMu.Unlock()
-	l.spawn(func() { l.processLogs(ch, stop, done, flush) })
+	l.spawn(func() { l.processLogs(r) })
 	return nil
 }
 
-// Stop detaches producers, drains accepted records, and joins the processor.
+// Stop closes the queue, drains accepted records, and joins the processor.
 // After a timeout, Stop can be retried; Start and resource replacement remain
 // blocked until that processor exits. The default timeout is 2x flush interval.
 func (l *Logger) Stop(timeout ...time.Duration) error {
@@ -280,18 +282,17 @@ func (l *Logger) Stop(timeout ...time.Duration) error {
 }
 
 func (l *Logger) stopLocked(timeout ...time.Duration) error {
-	l.sendMu.Lock()
-	if l.state.Started.Swap(false) {
-		l.refreshLevelGate()
-		l.state.ActiveLogChannel.Store((chan logRecord)(nil))
-		close(l.state.ProcStop.Load().(chan struct{}))
-	}
-	l.sendMu.Unlock()
-
-	done, _ := l.state.ProcDone.Load().(chan struct{})
-	if done == nil {
+	r := l.state.run.Load()
+	if r == nil {
 		return nil
 	}
+	if l.state.Started.Load() {
+		r.close() // first: no record is accepted that the last drain will not take
+		l.state.Started.Store(false)
+		l.refreshLevelGate()
+		close(r.stop)
+	}
+
 	effectiveTimeout := 2 * time.Duration(l.getConfig().FlushIntervalMs) * time.Millisecond
 	if len(timeout) > 0 {
 		effectiveTimeout = timeout[0]
@@ -299,14 +300,14 @@ func (l *Logger) stopLocked(timeout ...time.Duration) error {
 	effectiveTimeout = max(effectiveTimeout, minWaitTime)
 	// Prefer an already completed processor even with a tiny timeout.
 	select {
-	case <-done:
+	case <-r.done:
 		return l.processorErr
 	default:
 	}
 	timer := time.NewTimer(effectiveTimeout)
 	defer timer.Stop()
 	select {
-	case <-done:
+	case <-r.done:
 		return l.processorErr
 	case <-timer.C:
 		return fmtErrorf("processor did not exit within timeout (%v)", effectiveTimeout)
@@ -330,8 +331,11 @@ func (l *Logger) Shutdown(timeout ...time.Duration) error {
 		return err
 	}
 	l.state.IsInitialized.Store(false)
-	if file, _ := l.state.CurrentFile.Load().(*os.File); file != nil {
-		err = errors.Join(err, file.Sync(), file.Close())
+	if file := l.openFile(); file != nil {
+		if l.watch.unsynced { // the processor's last act was a sync, unless it failed
+			err = errors.Join(err, file.Sync())
+		}
+		err = errors.Join(err, file.Close())
 		l.state.CurrentFile.Store((*os.File)(nil))
 	}
 	return err
@@ -341,18 +345,13 @@ func (l *Logger) Shutdown(timeout ...time.Duration) error {
 // The timeout covers queueing and confirmation. Concurrent later records need
 // not be drained, so sustained producers cannot starve the barrier.
 func (l *Logger) Flush(timeout time.Duration) error {
-	l.sendMu.RLock()
 	if !l.state.IsInitialized.Load() || l.state.ShutdownCalled.Load() {
-		l.sendMu.RUnlock()
 		return fmtErrorf("logger not initialized or already shut down")
 	}
 	if !l.state.Started.Load() {
-		l.sendMu.RUnlock()
 		return fmtErrorf("logger not started")
 	}
-	requests := l.state.flushRequestChan
-	done := l.state.ProcDone.Load().(chan struct{})
-	l.sendMu.RUnlock()
+	r := l.state.run.Load()
 	if timeout <= 0 {
 		return fmtErrorf("timeout waiting for flush confirmation (%v)", timeout)
 	}
@@ -361,8 +360,8 @@ func (l *Logger) Flush(timeout time.Duration) error {
 	defer timer.Stop()
 	request := flushRequest{done: make(chan error, 1)}
 	select {
-	case requests <- request:
-	case <-done:
+	case r.flush <- request:
+	case <-r.done:
 		return fmtErrorf("processor stopped during flush")
 	case <-timer.C:
 		return fmtErrorf("timeout sending flush request (%v)", timeout)
@@ -370,7 +369,7 @@ func (l *Logger) Flush(timeout time.Duration) error {
 	select {
 	case err := <-request.done:
 		return err
-	case <-done:
+	case <-r.done:
 		return fmtErrorf("processor stopped during flush")
 	case <-timer.C:
 		return fmtErrorf("timeout waiting for flush confirmation (%v)", timeout)
@@ -467,9 +466,10 @@ func (l *Logger) Flags() int64 {
 }
 
 // Dropped is how many records were lost since the logger was made: refused by a
-// full queue, a stop under way or a restart from ApplyConfig, failed at the
-// output, or deleted with an active file over the total. Records logged while
-// stopped are not counted. It is the PROC heartbeat's total_dropped_logs.
+// full queue, a stop under way or a restart from ApplyConfig, left by a processor
+// that faulted, failed at the output, or deleted with an active file over the
+// total. Records logged while stopped are not counted. It is the PROC
+// heartbeat's total_dropped_logs.
 func (l *Logger) Dropped() uint64 {
 	return l.state.TotalDroppedLogs.Load()
 }

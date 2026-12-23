@@ -1,6 +1,6 @@
 # To Do
 
-- `min_disk_free_kb` is inert without statfs. Windows has `GetDiskFreeSpaceExW` through `syscall.NewLazyDLL`, OpenBSD `syscall.Statfs` with `F_bavail` and `F_bsize`; NetBSD, Solaris and illumos need `statvfs`, which `syscall` lacks.
+- `min_disk_free_kb` is inert without statfs. Windows has `GetDiskFreeSpaceExW` through `syscall.NewLazyDLL`, OpenBSD `syscall.Statfs` with `F_bavail` and `F_bsize`; NetBSD, Solaris and illumos need `statvfs`, which `syscall` lacks. On Linux it takes `f_bsize` for the block of a mount that counts in `f_frsize`, as FUSE may.
 - `level` takes its names, and `file_mode` its octal digits, only through `ApplyConfigString` and the builder: a loader filling `Config` reads integers, `640` as decimal. A level and a mode type with `UnmarshalText` and `MarshalText` closes it once the loader honors them.
 - The defaults contradict each other: `format=raw` shows neither the timestamp nor the level that `show_timestamp` and `show_level` default on, and with `sanitization=raw` a default file takes control characters. Default `format=txt`, or the two show keys off.
 - A restart from `ApplyConfig` that times out, or a file that fails to open, leaves the directories and the empty file it made. Remove what the call created when it fails.
@@ -10,4 +10,7 @@
 - `Config` holds KB only, and a caller multiplying MB by hand overflows before `Validate`: the builder's range check as methods on `Config`.
 - Nothing checks who may write the log directory or what sits at the log path before `ApplyConfig` creates both. An exported check that makes nothing: an existing directory others cannot write, an existing path a regular file; `ApplyConfig` runs it too. Windows reports every directory as writable by all.
 - A log directory removed under a running logger is not made again: records go to the unlinked file uncounted, then drop. Recreate it where the removed file is reopened.
+- A check that finds the disk low is not repeated sooner: records drop until the next one, up to `max_check_interval_ms` after the space is back. Check every `disk_check_interval_ms` while the last one failed.
+- A file rotated out is closed without a sync, so `Flush` leaves records it holds to the system. Sync it before the rename, or say so where `Flush` is documented.
+- A string laid over memory its owner reuses, as Fiber's `c.Path()` is without `Immutable`, is looked at and then copied: what it holds between the two reaches the log unescaped. `Serializer.WriteBytes` copies first and looks at its copy; do the same in `WriteString` and in `Sanitize`.
 - A file of the cleanup scope that cannot be removed (immutable, or another owner's in a sticky directory) is reported at every disk check, and when such files alone exceed the total the active file is still rotated and deleted, to no effect. Report it once an episode, and rotate the active file out only when its size covers what is still over.

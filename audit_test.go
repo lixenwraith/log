@@ -255,20 +255,21 @@ func TestDrainFlushIsBounded(t *testing.T) {
 	c := DefaultConfig()
 	c.Format = "raw"
 	mustNoErr(t, l.ApplyConfig(c), "apply")
-	ch := make(chan logRecord, 4)
-	for range cap(ch) {
-		ch <- logRecord{Args: []any{"x"}}
+	q := newQueue(4)
+	refill := func() { isTrue(t, q.push(newRecord(0, LevelInfo, []any{"x"})), "room in the queue") }
+	for range 4 {
+		refill()
 	}
-	l.state.StdoutWriter.Store(&sink{w: writerFunc(func(p []byte) (int, error) { ch <- logRecord{Args: []any{"later"}}; return len(p), nil })})
+	l.state.StdoutWriter.Store(&sink{w: writerFunc(func(p []byte) (int, error) { refill(); return len(p), nil })})
 	done := make(chan struct{})
-	go func() { l.drain(ch); close(done) }()
+	go func() { l.processRecords(q, true); close(done) }()
 	select {
 	case <-done:
 	case <-time.After(time.Second):
 		t.Fatal("drain starved on refilled queue")
 	}
 	equal(t, l.state.TotalLogsProcessed.Load(), uint64(4), "bounded work")
-	equal(t, len(ch), 4, "later records left for next iteration")
+	equal(t, q.end()-q.head.Load(), uint64(4), "later records left for next iteration")
 }
 
 type writerFunc func([]byte) (int, error)

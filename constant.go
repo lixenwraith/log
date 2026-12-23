@@ -56,10 +56,11 @@ const (
 const (
 	// Minimum wait time used throughout the package
 	minWaitTime = 10 * time.Millisecond
-	// Record time between checks that the log path still names the open file;
-	// bounds the writes lost to a file replaced or removed under the logger
-	fileCheckInterval = 10 * time.Millisecond
-	// Record time between tries of a rotation that failed: until one succeeds
+	// Record time between checks that the log path still names the open file:
+	// at most ten a second, whatever the rate, and one before a record that
+	// follows a pause. Bounds the writes lost to a file removed under the logger
+	pathCheckInterval = 100 * time.Millisecond
+	// Time between tries of a rotation that failed: until one succeeds
 	// records go to the file left under the path, or drop when none is
 	rotateRetryInterval = 100 * time.Millisecond
 	// Least wait of a restart from ApplyConfig for the old processor to drain:

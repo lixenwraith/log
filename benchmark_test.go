@@ -5,8 +5,8 @@ import (
 	"time"
 )
 
-// The benchmarks up to BenchmarkProcessLogRecord measure the producer path:
-// format selection, channel send, and drop accounting. File writes complete
+// The benchmarks up to BenchmarkProcessRecords measure the producer path: the
+// record, its place in the queue, and drop accounting. File writes complete
 // asynchronously in the processor and are not attributed to their iterations.
 
 // BenchmarkLoggerInfo measures the default raw-format path.
@@ -83,7 +83,7 @@ func BenchmarkLoggerSanitized(b *testing.B) {
 	}
 }
 
-// BenchmarkConcurrentLogging measures contention on the shared channel.
+// BenchmarkConcurrentLogging measures contention on the shared queue.
 func BenchmarkConcurrentLogging(b *testing.B) {
 	logger, _ := newTestLogger(b)
 
@@ -97,14 +97,16 @@ func BenchmarkConcurrentLogging(b *testing.B) {
 	})
 }
 
-// BenchmarkProcessLogRecord measures the processor's write path, which the
-// producer benchmarks above do not see. Record stamps advance by step to stand
-// for a logging rate: at 100/s every record is due a log path check.
-func BenchmarkProcessLogRecord(b *testing.B) {
+// BenchmarkProcessRecords measures the processor's side, which the producer
+// benchmarks above do not see: formatting, the path check and the write, for
+// records that come one at a time and for bursts that share their writes.
+// Stamps advance by step to stand for a logging rate.
+func BenchmarkProcessRecords(b *testing.B) {
 	for _, bc := range []struct {
-		name string
-		step time.Duration // 0: time.Now per record, as emit stamps it
-	}{{"ts=now", 0}, {"rate=1k/s", time.Millisecond}, {"rate=100/s", 10 * time.Millisecond}} {
+		name  string
+		burst int64
+		step  time.Duration
+	}{{"rate=100/s", 1, 10 * time.Millisecond}, {"rate=1k/s", 1, time.Millisecond}, {"burst=64", 64, 0}} {
 		b.Run(bc.name, func(b *testing.B) {
 			l := NewLogger()
 			c := DefaultConfig()
@@ -115,16 +117,19 @@ func BenchmarkProcessLogRecord(b *testing.B) {
 			c.MaxSizeKB, c.MaxTotalSizeKB = 0, 0
 			mustNoErr(b, l.ApplyConfig(c), "ApplyConfig") // not started: the benchmark is the processor
 			b.Cleanup(func() { _ = l.Shutdown() })
-			rec := logRecord{Flags: l.getFlags(), Level: LevelInfo, Args: []any{"benchmark message", 42}}
+			q := ownQueue(l, bc.burst)
+			args := []any{"benchmark message", 42}
 			ts := time.Now()
 			b.ReportAllocs()
-			for b.Loop() {
-				if ts = ts.Add(bc.step); bc.step == 0 {
-					ts = time.Now()
+			for n := int64(1); b.Loop(); n++ {
+				r := newRecord(l.getFlags(), LevelInfo, args)
+				ts = ts.Add(bc.step)
+				r.TimeStamp = ts
+				if !q.push(r) {
+					b.Fatal("queue full")
 				}
-				rec.TimeStamp = ts
-				if l.processLogRecord(rec) == 0 {
-					b.Fatal("record not written")
+				if n%bc.burst == 0 {
+					l.processRecords(q, true)
 				}
 			}
 		})

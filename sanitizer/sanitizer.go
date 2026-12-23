@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode"
@@ -65,15 +66,38 @@ var policyRules = map[PolicyPreset][]rule{
 	PolicyShell: {{filter: FilterShellSpecial | FilterWhitespace | FilterControl, transform: TransformStrip}},
 }
 
+// Byte classes: what a byte asks of whoever writes a string holding it. One of
+// no class takes the path rune by rune: a byte of a multi-byte rune, and every
+// byte of a Sanitizer that was never indexed.
+const (
+	classClean uint8 = 1 << iota // ASCII that no rule matches: raw writes it as it is
+	classPlain                   // clean, and as it is in txt and json too
+	classQuote                   // as classPlain, but its txt value is quoted
+)
+
+// asciiClass holds the classes without rules
+var asciiClass = func() (t [256]uint8) {
+	for c := range utf8.RuneSelf {
+		t[c] = classClean
+		if quoteASCII[c] && !quoteEscapes[c] {
+			t[c] |= classQuote
+		} else if !quoteASCII[c] {
+			t[c] |= classPlain
+		}
+	}
+	return
+}()
+
 // Sanitizer provides chainable text sanitization
 type Sanitizer struct {
 	rules []rule
-	ascii [utf8.RuneSelf]bool // the ASCII runes some rule matches
+	class [256]uint8 // of each byte under these rules
 }
 
 func New() *Sanitizer {
 	return &Sanitizer{
 		rules: []rule{},
+		class: asciiClass,
 	}
 }
 
@@ -100,23 +124,20 @@ func (s *Sanitizer) Policy(preset PolicyPreset) *Sanitizer {
 	return s
 }
 
-// index records the ASCII runes some rule matches, so a clean byte costs one
-// lookup; a predicate must therefore depend on its rune alone
+// index takes their classes from the ASCII runes some rule matches, so a clean
+// byte costs one lookup; a predicate must therefore depend on its rune alone
 func (s *Sanitizer) index() {
-	for c := range s.ascii {
-		s.ascii[c] = false
-		for _, rl := range s.rules {
-			if rl.matches(rune(c)) {
-				s.ascii[c] = true
-				break
-			}
+	s.class = asciiClass
+	for c := range utf8.RuneSelf {
+		if slices.ContainsFunc(s.rules, func(rl rule) bool { return rl.matches(rune(c)) }) {
+			s.class[c] = 0
 		}
 	}
 }
 
 // ruleFor returns the index of the first rule matching r, or -1
 func (s *Sanitizer) ruleFor(r rune) int {
-	if r < utf8.RuneSelf && !s.ascii[r] {
+	if r < utf8.RuneSelf && s.class[r] != 0 {
 		return -1
 	}
 	for i, rl := range s.rules {
@@ -174,10 +195,7 @@ func normalizeUTF8(data string) string {
 // firstMatch returns the byte index of the first rune matching any rule, -1 if none
 func (s *Sanitizer) firstMatch(data string) int {
 	for i := 0; i < len(data); i++ {
-		if c := data[i]; c < utf8.RuneSelf {
-			if s.ascii[c] {
-				return i
-			}
+		if s.class[data[i]] != 0 {
 			continue
 		}
 		r, size := utf8.DecodeRuneInString(data[i:])
@@ -262,61 +280,140 @@ func applyTransform(buf *[]byte, r rune, transformMask uint64) {
 	}
 }
 
-// Serializer implements format-specific output behaviors
+// form is a Serializer's format
+type form uint8
+
+const (
+	formRaw form = iota + 1
+	formTxt
+	formBare
+	formJSON
+)
+
+// Serializer implements format-specific output behaviors; NewSerializer makes one
 type Serializer struct {
 	sanitizer *Sanitizer
-	format    string
+	form      form
 }
 
 // NewSerializer writes for format, txt when it is unknown, through san or a
-// sanitizer without rules when san is nil
+// sanitizer without rules when san is nil. The format bare is txt without its
+// quotes, for a field that its place marks, as a record's timestamp.
 func NewSerializer(format string, san *Sanitizer) *Serializer {
 	if san == nil {
 		san = New()
 	}
-	if format != "raw" && format != "json" && format != "txt" {
-		format = "txt"
+	se := &Serializer{form: formTxt, sanitizer: san}
+	switch format {
+	case "raw":
+		se.form = formRaw
+	case "json":
+		se.form = formJSON
+	case "bare":
+		se.form = formBare
 	}
-	return &Serializer{
-		format:    format,
-		sanitizer: san,
-	}
+	return se
 }
 
 // WriteString writes a string with format-specific handling. The sanitizer
 // runs first as a content transform; the txt and json transport encodings run
 // last whatever the policy, so a value cannot break its record. Raw has none.
 func (se *Serializer) WriteString(buf *[]byte, s string) {
-	switch se.format {
-	case "raw":
-		*buf = append(*buf, se.sanitizer.Sanitize(s)...)
-
-	case "txt":
-		sanitized := se.sanitizer.Sanitize(s)
-		if se.NeedsQuotes(sanitized) {
-			*buf = append(*buf, '"')
-			*buf = appendQuoted(*buf, sanitized)
-			*buf = append(*buf, '"')
-		} else {
-			*buf = append(*buf, sanitized...)
-		}
-
-	case "json":
-		*buf = append(*buf, '"')
-		*buf = appendQuoted(*buf, se.sanitizer.Sanitize(s))
-		*buf = append(*buf, '"')
-
+	if se.verbatim() {
+		*buf = append(*buf, s...)
+		return
+	}
+	n, quotes := unchanged(se, s)
+	switch {
+	case n < len(s) || n == 0:
+		se.write(buf, s, n, quotes)
+	case se.form == formJSON || se.form == formTxt && quotes:
+		*buf = append(append(append(*buf, '"'), s...), '"')
+	default:
+		*buf = append(*buf, s...)
 	}
 }
 
-// appendQuoted escapes the quote, the backslash, control characters and the
-// line separators as JSON does, and replaces malformed UTF-8: the quoting of
-// every txt and json string
-func appendQuoted(dst []byte, s string) []byte {
+// write writes s as WriteString does where not all of it is written as it is:
+// its first n bytes are, as unchanged found
+func (se *Serializer) write(buf *[]byte, s string, n int, quotes bool) {
+	if se.form == formRaw {
+		*buf = se.sanitizer.AppendSanitize(append(*buf, s[:n]...), s[n:])
+		return
+	}
+	rest := ""
+	if n < len(s) {
+		rest = se.sanitizer.Sanitize(s[n:])
+		quotes = quotes || rest != "" && se.NeedsQuotes(rest)
+	}
+	switch {
+	case se.form == formJSON || se.form == formTxt && (quotes || n == 0 && rest == ""):
+		*buf = append(append(*buf, '"'), s[:n]...)
+		*buf = append(appendEscaped(*buf, rest, true), '"')
+	case se.form == formBare:
+		*buf = appendEscaped(append(*buf, s[:n]...), rest, false)
+	default:
+		*buf = append(append(*buf, s[:n]...), rest...)
+	}
+}
+
+// WriteBytes writes b as WriteString does a string, without an allocation for a
+// b that is written unchanged. b is appended first and judged there: its owner
+// may still write to it, and what was not looked at must not reach the output.
+func (se *Serializer) WriteBytes(buf *[]byte, b []byte) {
+	at := len(*buf)
+	dst := append(*buf, b...)
+	if se.verbatim() {
+		*buf = dst
+		return
+	}
+	n, quotes := unchanged(se, dst[at:])
+	switch {
+	case n < len(dst)-at || n == 0:
+		text := string(dst[at:])
+		*buf = dst[:at]
+		se.write(buf, text, n, quotes)
+	case se.form == formJSON || se.form == formTxt && quotes:
+		dst = append(dst, `""`...)
+		copy(dst[at+1:], dst[at:at+n])
+		dst[at] = '"'
+		*buf = dst
+	default:
+		*buf = dst
+	}
+}
+
+// verbatim reports whether every text is written as it is: in raw, without a rule
+func (se *Serializer) verbatim() bool {
+	return se.form == formRaw && len(se.sanitizer.rules) == 0
+}
+
+// unchanged returns how many bytes at the start of s are written as they are,
+// and whether one of them asks for the quotes of a txt value
+func unchanged[T string | []byte](se *Serializer, s T) (n int, quotes bool) {
+	mask := classPlain | classQuote
+	if se.form == formRaw {
+		mask = classClean
+	}
+	seen, classes := uint8(0), &se.sanitizer.class
+	for ; n < len(s); n++ {
+		class := classes[s[n]]
+		if class&mask == 0 {
+			break
+		}
+		seen |= class
+	}
+	return n, seen&classQuote != 0
+}
+
+// appendEscaped escapes the quote when quoted, the backslash, control
+// characters and the line separators as JSON does, and replaces malformed
+// UTF-8: the transport encoding of every txt and json string
+func appendEscaped(dst []byte, s string, quoted bool) []byte {
 	start := 0
 	for i := 0; i < len(s); {
 		if c := s[i]; c < utf8.RuneSelf {
-			if quoteEscapes[c] {
+			if quoteEscapes[c] && (quoted || c != '"') {
 				dst = append(dst, s[start:i]...)
 				applyTransform(&dst, rune(c), TransformJSONEscape)
 				start = i + 1
@@ -328,7 +425,7 @@ func appendQuoted(dst []byte, s string) []byte {
 		if r == utf8.RuneError && size == 1 { // malformed: U+FFFD, as encoding/json writes it
 			dst = append(append(dst, s[start:i]...), "\ufffd"...)
 			start = i + 1
-		} else if matchesFilter(r, quotedFilters) {
+		} else if r <= 0x9f || r == '\u2028' || r == '\u2029' { // quotedFilters, beyond ASCII
 			dst = append(dst, s[start:i]...)
 			applyTransform(&dst, r, TransformJSONEscape)
 			start = i + size
@@ -338,7 +435,7 @@ func appendQuoted(dst []byte, s string) []byte {
 	return append(dst, s[start:]...)
 }
 
-// quotedFilters match the runes appendQuoted escapes besides the quote and
+// quotedFilters match the runes appendEscaped escapes besides the quote and
 // the backslash; quoteEscapes caches their verdict on the ASCII runes
 const quotedFilters = FilterControl | FilterLineSeparator
 
@@ -365,10 +462,9 @@ func (se *Serializer) WriteBool(buf *[]byte, b bool) {
 
 // WriteNil writes nil in raw and null otherwise
 func (se *Serializer) WriteNil(buf *[]byte) {
-	switch se.format {
-	case "raw":
+	if se.form == formRaw {
 		*buf = append(*buf, "nil"...)
-	default:
+	} else {
 		*buf = append(*buf, "null"...)
 	}
 }
@@ -382,8 +478,7 @@ func (se *Serializer) WriteComplex(buf *[]byte, v any) {
 		se.WriteString(buf, "<cyclic or oversized value>")
 		return
 	}
-	str := fmt.Sprintf("%+v", v)
-	se.WriteString(buf, str)
+	se.WriteBytes(buf, fmt.Appendf((*buf)[len(*buf):], "%+v", v)) // written where it goes, if there is room
 }
 
 // boundedValue limits depth and total traversal work without allocating a
@@ -428,7 +523,14 @@ func boundedValue(v reflect.Value, depth int, budget *int) bool {
 // WriteString to a string holding the DEL or C1 controls Marshal leaves raw.
 // On error buf is unchanged.
 func (se *Serializer) WriteJSON(buf *[]byte, v any) error {
-	data, err := json.Marshal(v)
+	// Given an interface's address, encoding/json walks a map[string]any
+	// without reflection, an allocation a value less
+	target := v
+	if fields, ok := v.(map[string]any); ok {
+		var walked any = fields
+		target = &walked
+	}
+	data, err := json.Marshal(target)
 	if err != nil {
 		return err
 	}
@@ -438,29 +540,39 @@ func (se *Serializer) WriteJSON(buf *[]byte, v any) error {
 	}
 	// Marshal has already validated the JSON. Only string tokens need rewriting;
 	// copying the other bytes preserves numbers, booleans, and container shapes.
-	text := string(data) // tokens are cut from it for firstMatch, without a copy each
-	start := 0
+	start, text := 0, "" // data, once a token of it is matched rune by rune
 	for i := 0; i < len(data); i++ {
 		if data[i] != '"' {
 			continue
 		}
-		end, escaped := i+1, false
+		end, escaped, plain := i+1, false, true
 		for data[end] != '"' {
 			if data[end] == '\\' {
 				end, escaped = end+1, true
+			} else if se.sanitizer.class[data[end]]&(classPlain|classQuote) == 0 {
+				plain = false
 			}
 			end++
 		}
 		// Marshal's escapes are the transport's but for DEL and C1, so a token
 		// without those, and without an escape or a match to decode, is copied
-		if !hasRawControl(data[i+1:end]) && (len(se.sanitizer.rules) == 0 || !escaped && se.sanitizer.firstMatch(text[i+1:end]) < 0) {
+		copied := !escaped && plain
+		if !copied && !hasRawControl(data[i+1:end]) {
+			if copied = len(se.sanitizer.rules) == 0; !copied && !escaped {
+				if text == "" {
+					text = string(data)
+				}
+				copied = se.sanitizer.firstMatch(text[i+1:end]) < 0
+			}
+		}
+		if copied {
 			i = end
 			continue
 		}
 		*buf = append(*buf, data[start:i]...)
 		var value string
 		_ = json.Unmarshal(data[i:end+1], &value)
-		quoted := Serializer{format: "json", sanitizer: se.sanitizer}
+		quoted := Serializer{form: formJSON, sanitizer: se.sanitizer}
 		quoted.WriteString(buf, value)
 		i, start = end, end+1
 	}
@@ -489,12 +601,13 @@ var quoteASCII = func() (t [utf8.RuneSelf]bool) {
 	return
 }()
 
-// NeedsQuotes reports whether WriteString quotes s: always in json, never in raw
+// NeedsQuotes reports whether WriteString quotes s: always in json, never in
+// raw and bare
 func (se *Serializer) NeedsQuotes(s string) bool {
-	switch se.format {
-	case "json":
+	switch se.form {
+	case formJSON:
 		return true
-	case "txt":
+	case formTxt:
 		if len(s) == 0 {
 			return true
 		}

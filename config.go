@@ -32,7 +32,7 @@ type Config struct {
 	Sanitization    sanitizer.PolicyPreset `toml:"sanitization"`     // "raw", "json", "txt", "shell"
 
 	// Buffer and size limits
-	BufferSize     int64 `toml:"buffer_size"`       // Channel buffer size
+	BufferSize     int64 `toml:"buffer_size"`       // Queue capacity in records
 	MaxSizeKB      int64 `toml:"max_size_kb"`       // Max size per log file
 	MaxTotalSizeKB int64 `toml:"max_total_size_kb"` // Max total size of all logs in dir
 	MinDiskFreeKB  int64 `toml:"min_disk_free_kb"`  // Minimum free disk space required
@@ -47,7 +47,7 @@ type Config struct {
 	FileMode int64 `toml:"file_mode"`
 
 	// Timers
-	FlushIntervalMs    int64   `toml:"flush_interval_ms"`    // Interval for flushing file buffer
+	FlushIntervalMs    int64   `toml:"flush_interval_ms"`    // Interval of the periodic sync
 	TraceDepth         int64   `toml:"trace_depth"`          // Default trace depth (0-10)
 	RetentionPeriodHrs float64 `toml:"retention_period_hrs"` // Hours to keep logs (0=disabled)
 	RetentionCheckMins float64 `toml:"retention_check_mins"` // How often to check retention
@@ -208,7 +208,7 @@ func (c *Config) Validate() error {
 		fail("cleanup_prefix", "cleanup_prefix cannot be empty with cleanup_scope prefix")
 	}
 
-	// One million records already reserve over 100 MiB before make(chan)
+	// One million records that wait take over 200 MiB
 	if c.BufferSize <= 0 {
 		fail("buffer_size", "buffer_size must be positive: %d", c.BufferSize)
 	} else if c.BufferSize > 1<<20 {

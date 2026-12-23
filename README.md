@@ -8,7 +8,7 @@ A buffered, rotating file logger for Go with disk management, operational heartb
 
 ## Key Features
 
-- **Asynchronous logging**: producers never wait for queue capacity or I/O
+- **Asynchronous logging**: producers never wait for queue capacity, I/O or each other
 - **Rotation and disk management**: size rotation, retention, total-size and free-space limits that by default delete only the logger's own files
 - **Follows external edits**: a log file replaced, moved or truncated under the logger is picked up
 - **Heartbeats** with logger, disk and runtime statistics
@@ -63,7 +63,7 @@ go get github.com/lixenwraith/log
 
 ## Architecture Overview
 
-Applications enqueue records into a bounded channel. A single background processor formats records, writes output, rotates files, and performs cleanup. A short read lock coordinates enqueues with lifecycle changes; producers never wait for queue capacity or output I/O. Full queues drop records and increment counters.
+Applications enqueue records into a bounded lock-free queue; a full one drops the record and counts it. A single background processor formats the records, writes those queued together to the file in one call, rotates files, and performs cleanup. An idle logger runs no flush timer.
 
 Call `ApplyConfig` (or `Build`) and then `Start` before logging. `Stop` drains accepted records and can be followed by `Start`. `Shutdown` also closes the file; after a timeout, retry it to finish cleanup. See the [API reference](doc/api.md) for ownership and concurrency rules.
 

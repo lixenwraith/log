@@ -95,6 +95,8 @@ adapter := compat.NewFastHTTPAdapter(logger,
 fiberlog.SetLogger(compat.FiberLogger[fiberlog.Level, any, fiberlog.CommonLogger]{FiberAdapter: fiberAdapter})
 ```
 
+Fiber reuses the memory under its strings (`c.Path()`, `c.Get()`) once a handler returns, and a record is formatted later: set Fiber's `Immutable`, or log copies.
+
 `SetLevel` and `SetOutput` act on the shared Logger: its level, with Fatal and Panic at Error, and its console writer. `WithContext` ignores the context.
 
 ## Fatal and Panic

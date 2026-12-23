@@ -30,7 +30,6 @@ const (
 
 // Formatter manages formatting of log entries
 type Formatter struct {
-	sanitizer       *sanitizer.Sanitizer
 	format          string
 	timestampFormat string
 	timestampUTC    bool
@@ -42,6 +41,7 @@ type Formatter struct {
 	// Serializers are stateless and format-fixed; built once to keep the
 	// per-record path allocation-free
 	serTxt   *sanitizer.Serializer
+	serBare  *sanitizer.Serializer // txt's timestamp and trace
 	serJSON  *sanitizer.Serializer
 	serRaw   *sanitizer.Serializer
 	serPlain *sanitizer.Serializer
@@ -74,13 +74,12 @@ func New(s ...*sanitizer.Sanitizer) *Formatter {
 		san = sanitizer.New() // Default passthrough sanitizer
 	}
 	return &Formatter{
-		sanitizer:       san,
 		format:          "txt",
 		timestampFormat: time.RFC3339Nano,
 		showTimestamp:   true,
 		showLevel:       true,
-		buf:             make([]byte, 0, 1024),
 		serTxt:          sanitizer.NewSerializer("txt", san),
+		serBare:         sanitizer.NewSerializer("bare", san),
 		serJSON:         sanitizer.NewSerializer("json", san),
 		serRaw:          sanitizer.NewSerializer("raw", san),
 		serPlain:        sanitizer.NewSerializer("raw", sanitizer.New()),
@@ -224,8 +223,8 @@ func (f *Formatter) AppendFormatWithOptionsCtx(dst []byte, format string, ctx Co
 	switch format {
 	case "raw":
 		start := len(dst)
-		for i, arg := range args {
-			dst = f.appendValue(dst, arg, serializer, i > 0)
+		for _, arg := range args {
+			dst = f.appendValue(dst, arg, serializer, len(dst) > start)
 		}
 		// One newline ends the record, unless its values end in one already
 		if len(dst) == start || dst[len(dst)-1] != '\n' {
@@ -279,22 +278,22 @@ func (f *Formatter) FormatArgs(args ...any) []byte {
 // AppendArgs appends multiple space-separated values to dst. Safe for
 // concurrent use.
 func (f *Formatter) AppendArgs(dst []byte, args ...any) []byte {
-	serializer := f.serializerFor(normalizeFormat(f.format))
-	for i, arg := range args {
-		dst = f.appendValue(dst, arg, serializer, i > 0)
+	serializer, start := f.serializerFor(normalizeFormat(f.format)), len(dst)
+	for _, arg := range args {
+		dst = f.appendValue(dst, arg, serializer, len(dst) > start)
 	}
 	return dst
 }
 
 func (f *Formatter) appendValue(dst []byte, v any, serializer *sanitizer.Serializer, needsSpace bool) []byte {
-	if needsSpace && len(dst) > 0 {
+	if needsSpace {
 		dst = append(dst, ' ')
 	}
 	switch val := v.(type) {
 	case string:
 		serializer.WriteString(&dst, val)
 	case []byte:
-		serializer.WriteString(&dst, string(val))
+		serializer.WriteBytes(&dst, val)
 	case int:
 		dst = strconv.AppendInt(dst, int64(val), 10)
 	case int8:
@@ -326,15 +325,18 @@ func (f *Formatter) appendValue(dst []byte, v any, serializer *sanitizer.Seriali
 	case nil:
 		serializer.WriteNil(&dst)
 	case time.Time:
-		serializer.WriteString(&dst, val.Format(f.timestampFormat))
-	case error:
-		serializer.WriteString(&dst, fmt.Sprint(val))
-	case fmt.Stringer:
-		serializer.WriteString(&dst, fmt.Sprint(val))
+		f.writeTime(&dst, val, serializer)
+	case error, fmt.Stringer:
+		serializer.WriteBytes(&dst, fmt.Append(dst[len(dst):], val)) // written where it goes, if there is room
 	default:
 		serializer.WriteComplex(&dst, val)
 	}
 	return dst
+}
+
+// writeTime writes t in the configured layout
+func (f *Formatter) writeTime(dst *[]byte, t time.Time, serializer *sanitizer.Serializer) {
+	serializer.WriteBytes(dst, t.AppendFormat((*dst)[len(*dst):], f.timestampFormat))
 }
 
 // Non-finite floats have no JSON number representation. Keep their spelling
@@ -399,8 +401,7 @@ func (f *Formatter) appendJSON(dst []byte, ctx Context, flags int64, timestamp t
 
 	if flags&FlagShowTimestamp != 0 {
 		dst = append(dst, `"time":`...)
-		var stamp [128]byte
-		serializer.WriteString(&dst, string(timestamp.AppendFormat(stamp[:0], f.timestampFormat)))
+		f.writeTime(&dst, timestamp, serializer)
 		needsComma = true
 	}
 
@@ -501,11 +502,10 @@ func (f *Formatter) appendJSON(dst []byte, ctx Context, flags int64, timestamp t
 }
 
 func (f *Formatter) appendTxt(dst []byte, ctx Context, flags int64, timestamp time.Time, level int64, trace string, args []any, serializer *sanitizer.Serializer) []byte {
-	needsSpace := false
+	needsSpace, start := false, len(dst)
 
 	if flags&FlagShowTimestamp != 0 {
-		var stamp [128]byte
-		dst = f.appendBare(dst, string(timestamp.AppendFormat(stamp[:0], f.timestampFormat)))
+		f.writeTime(&dst, timestamp, f.serBare)
 		needsSpace = true
 	}
 
@@ -523,7 +523,7 @@ func (f *Formatter) appendTxt(dst []byte, ctx Context, flags int64, timestamp ti
 		}
 		serializer.WriteString(&dst, f.ctxKeys.Tag)
 		dst = append(dst, '=')
-		dst = f.appendValue(dst, ctx.Tag, serializer, false)
+		serializer.WriteString(&dst, ctx.Tag)
 		needsSpace = true
 	}
 	for i, key := range f.ctxKeys.Vals {
@@ -543,7 +543,7 @@ func (f *Formatter) appendTxt(dst []byte, ctx Context, flags int64, timestamp ti
 		if needsSpace {
 			dst = append(dst, ' ')
 		}
-		dst = f.appendBare(dst, trace)
+		f.serBare.WriteString(&dst, trace)
 		needsSpace = true
 	}
 
@@ -559,31 +559,11 @@ func (f *Formatter) appendTxt(dst []byte, ctx Context, flags int64, timestamp ti
 		}
 	} else {
 		for _, arg := range args {
-			dst = f.appendValue(dst, arg, serializer, needsSpace)
-			needsSpace = true
+			dst = f.appendValue(dst, arg, serializer, len(dst) > start)
 		}
 	}
 
 	dst = append(dst, '\n')
-	return dst
-}
-
-// bareEscape is txt's transport for the timestamp and trace, never quoted:
-// backslashes, control characters and line separators escaped as in quotes
-var bareEscape = sanitizer.New().Rule(sanitizer.FilterControl|sanitizer.FilterLineSeparator, sanitizer.TransformJSONEscape).
-	RuleFunc(func(r rune) bool { return r == '\\' }, sanitizer.TransformJSONEscape)
-
-// appendBare writes the timestamp or trace through the policy, then through
-// bareEscape only when a byte may need it: an ASCII field costs no allocation
-func (f *Formatter) appendBare(dst []byte, s string) []byte {
-	mark := len(dst)
-	dst = f.sanitizer.AppendSanitize(dst, s)
-	for _, c := range dst[mark:] {
-		if c < 0x20 || c >= 0x7f || c == '\\' {
-			field := string(dst[mark:])
-			return bareEscape.AppendSanitize(dst[:mark], field)
-		}
-	}
 	return dst
 }
 
@@ -593,8 +573,8 @@ const maxKeptBuffer = 64 << 10
 
 // scratch is the internal buffer, emptied for a buffered call
 func (f *Formatter) scratch() []byte {
-	if cap(f.buf) > maxKeptBuffer {
-		f.buf = nil
+	if f.buf == nil || cap(f.buf) > maxKeptBuffer {
+		f.buf = make([]byte, 0, 1024)
 	}
 	return f.buf[:0]
 }

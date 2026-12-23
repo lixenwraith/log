@@ -15,7 +15,7 @@ import (
 // Fixed workloads assert accounting and uniqueness; they do not depend on the
 // scheduler producing a particular drop rate or on a wall-clock soak duration.
 func TestStressQueueAccounting(t *testing.T) {
-	for _, capacity := range []int64{8, 16384} {
+	for _, capacity := range []int64{5, 8, 16384} { // the ring of the first is longer
 		t.Run(strconv.FormatInt(capacity, 10), func(t *testing.T) {
 			const workers, perWorker = 32, 512
 			var output bytes.Buffer
@@ -71,7 +71,7 @@ func TestStressLifecycleAccounting(t *testing.T) {
 			for i := range perWorker {
 				// Exercise the enqueue boundary directly: public level-gated calls made
 				// while stopped intentionally never become attempted records.
-				l.sendLogRecord(logRecord{Args: []any{strconv.Itoa(worker*perWorker+i) + "\n"}})
+				l.sendLogRecord(newRecord(0, LevelInfo, []any{strconv.Itoa(worker*perWorker+i) + "\n"}))
 			}
 		})
 	}

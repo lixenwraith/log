@@ -3,6 +3,7 @@ package log
 import (
 	"bytes"
 	"encoding/json"
+	"io"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -133,16 +134,16 @@ func TestDroppedHeartbeatAccounting(t *testing.T) {
 	c.Format = "json"
 	mustNoErr(t, l.ApplyConfig(c), "apply")
 	defer l.Shutdown()
-	ch := make(chan logRecord, 1)
-	l.state.ActiveLogChannel.Store(ch)
-	l.processLogRecord(logRecord{Args: []any{"application record"}})
+	q := ownQueue(l, 1)
+	l.sendLogRecord(newRecord(0, LevelInfo, []any{"application record"}))
+	l.processRecords(q, true)
 	l.state.DiskStatusOK.Store(false)
 	l.logProcHeartbeat()
-	l.processLogRecord(<-ch)
+	l.processRecords(q, true)
 	equal(t, l.state.TotalDroppedLogs.Load(), uint64(1), "dropped heartbeat")
 	l.state.DiskStatusOK.Store(true)
 	l.logProcHeartbeat()
-	l.processLogRecord(<-ch)
+	l.processRecords(q, true)
 	records := procRecords(t, readLog(t, c.Directory))
 	mustEqual(t, len(records), 1, "recovery heartbeat")
 	equal(t, numField(records[0], "total_dropped_logs"), float64(1), "persistent drops")
@@ -154,10 +155,12 @@ func TestAdaptiveDiskCheck(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		l := NewLogger()
 		c := DefaultConfig()
+		c.EnableFile, c.Directory = true, t.TempDir() // a console alone has no limits to check
 		c.DiskCheckIntervalMs = 100
 		c.MinCheckIntervalMs = 50
 		c.MaxCheckIntervalMs = 500
 		mustNoErr(t, l.ApplyConfig(c), "apply")
+		defer l.Shutdown()
 		timers := l.setupProcessingTimers()
 		defer l.stopProcessingTimers(timers)
 		for range 8 {
@@ -169,6 +172,67 @@ func TestAdaptiveDiskCheck(t *testing.T) {
 		}
 		equal(t, timers.diskInterval, 50*time.Millisecond, "repeated high load reaches minimum")
 	})
+}
+
+// However full the queue, the processor looks at its timers and requests after
+// a turn's records, few with a console, or once it wrote to the file; a drain
+// takes them all
+func TestATurnIsBounded(t *testing.T) {
+	for _, turn := range []struct {
+		console bool
+		value   any
+		takes   uint64
+	}{{false, "plain", batchRecords}, {true, "plain", consoleRecords}, {false, hostValue(func() {}), 2}} { // the first is written ahead of the second's String
+		l := NewLogger()
+		c := DefaultConfig()
+		c.EnableConsole, c.EnableFile, c.Directory = turn.console, !turn.console, t.TempDir()
+		mustNoErr(t, l.ApplyConfig(c), "apply") // not started: the test is the processor
+		defer l.Shutdown()
+		l.SetConsoleWriter(io.Discard)
+		q := ownQueue(l, 3*batchRecords)
+		for range 3 * batchRecords {
+			l.sendLogRecord(newRecord(0, LevelInfo, []any{turn.value}))
+		}
+		l.processRecords(q, false)
+		equal(t, q.end()-q.head.Load(), 3*batchRecords-turn.takes, "left after a turn")
+		l.processRecords(q, true)
+		equal(t, q.end()-q.head.Load(), uint64(0), "left after a drain")
+	}
+}
+
+// A logger that wrote nothing since the last disk check holds neither the buffer
+// of its writes nor records for another use
+func TestIdleLoggerHoldsNoBuffers(t *testing.T) {
+	l := NewLogger()
+	c := DefaultConfig()
+	c.EnableConsole, c.EnableFile, c.Directory = false, true, t.TempDir()
+	mustNoErr(t, l.ApplyConfig(c), "ApplyConfig") // not started: the test is the processor
+	defer l.Shutdown()
+	q := ownQueue(l, 1)
+	timers := l.setupProcessingTimers()
+	defer l.stopProcessingTimers(timers)
+	l.sendLogRecord(newRecord(0, LevelInfo, []any{"written"}))
+	l.processRecords(q, true)
+	for _, held := range []bool{true, false} {
+		l.handleDiskTick(q, timers)
+		s := q.spares.Load()
+		equal(t, l.batch.buf != nil, held, "buffer held")
+		equal(t, s.kept.Load() != s.took.Load(), held, "records held")
+	}
+}
+
+// The limits are checked once so much was written, whatever the interval
+func TestDiskIsCheckedAfterManyBytes(t *testing.T) {
+	l := NewLogger()
+	c := DefaultConfig()
+	c.EnableConsole, c.EnableFile, c.Directory = false, true, t.TempDir()
+	mustNoErr(t, l.ApplyConfig(c), "apply") // not started: the test is the processor
+	defer l.Shutdown()
+	q := ownQueue(l, 1)
+	l.load.bytes = reactiveCheckThresholdBytes
+	l.sendLogRecord(newRecord(0, LevelInfo, []any{"one more"}))
+	l.processRecords(q, true)
+	equal(t, l.load.bytes, int64(0), "bytes written since the last check")
 }
 
 // TestFlushBarrier verifies records enqueued before Flush are written before it returns.

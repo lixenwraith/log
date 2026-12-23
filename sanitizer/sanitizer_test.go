@@ -366,3 +366,15 @@ func BenchmarkSanitizerClean(b *testing.B) {
 		_ = s.Sanitize(input)
 	}
 }
+
+// A byte slice is copied, then looked at, so that one its owner writes to
+// meanwhile ends in a wrong text, never in an unchecked one. Here the copying
+// itself writes to it: it lies where it is copied to, or one byte after.
+func TestBytesAreCopiedThenLookedAt(t *testing.T) {
+	for from, want := range []string{`"-\nab"`, `"\nab"`} {
+		room := []byte("-\nab")
+		out := room[:0]
+		NewSerializer("json", nil).WriteBytes(&out, room[from:])
+		eq(t, string(out), want, "text of the slice as it was")
+	}
+}

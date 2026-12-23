@@ -102,16 +102,22 @@ func TestSerializerNumbers(t *testing.T) {
 	}
 }
 
-// The ASCII index is a cache of the rules: for every rune, the sanitizer
-// applies the rule a scan of all rules picks, and txt quoting agrees with the
-// rune classes it stands for
+// The byte classes are a cache of the rules: for every rune, the sanitizer
+// applies the rule a scan of all rules picks, txt quoting agrees with the rune
+// classes it stands for, and a string written in one look is written as the
+// sanitizer, the quotes and the escapes after one another write it
 func FuzzIndexAgreesWithRules(f *testing.F) {
 	for _, s := range []string{"", "plain <tag> a=b", "\x00\x7f\u0085‮世界", "\xff$(id)\t"} {
 		f.Add(s, uint8(1), uint64(FilterControl), uint64(TransformHexEncode), byte('a'))
 	}
 	f.Fuzz(func(t *testing.T, input string, policy uint8, filter, transform uint64, mark byte) {
 		policies := []PolicyPreset{PolicyRaw, PolicyTxt, PolicyJSON, PolicyShell}
-		s := New().Policy(policies[int(policy)%len(policies)]).Rule(filter, transform).
+		s := New()
+		forms := map[string]*Serializer{}
+		for _, format := range []string{"raw", "txt", "bare", "json"} {
+			forms[format] = NewSerializer(format, s) // before the rules, which count all the same
+		}
+		s.Policy(policies[int(policy)%len(policies)]).Rule(filter, transform).
 			RuleFunc(func(r rune) bool { return r == rune(mark) }, TransformStrip)
 		scan := func(r rune) int {
 			for i, rl := range s.rules {
@@ -146,6 +152,21 @@ func FuzzIndexAgreesWithRules(f *testing.F) {
 		}
 		if got := NewSerializer("txt", nil).NeedsQuotes(input); got != quotes {
 			t.Fatalf("NeedsQuotes(%q) = %v, want %v", input, got, quotes)
+		}
+		for format, se := range forms {
+			want := []byte(s.Sanitize(input))
+			switch {
+			case se.NeedsQuotes(string(want)):
+				want = append(appendEscaped([]byte{'"'}, string(want), true), '"')
+			case format == "bare":
+				want = appendEscaped(nil, string(want), false)
+			}
+			var text, bytes []byte
+			se.WriteString(&text, input)
+			se.WriteBytes(&bytes, []byte(input))
+			if string(text) != string(want) || string(bytes) != string(want) {
+				t.Fatalf("%s %q: string %q, bytes %q, want %q", format, input, text, bytes, want)
+			}
 		}
 	})
 }

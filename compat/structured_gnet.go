@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"sync"
 
 	"github.com/lixenwraith/log"
 )
@@ -11,11 +12,13 @@ import (
 // Only unindexed, single-argument verbs are eligible for extraction. Mixed
 // printf expressions fall back intact, rather than attributing an argument to
 // the wrong key (width, precision and explicit indexes may consume arguments).
-var keyValuePattern = regexp.MustCompile(`(\w+)\s*[:=]\s*%[vsdqxXeEfFgGpbcU]`)
+var keyValuePattern = sync.OnceValue(func() *regexp.Regexp {
+	return regexp.MustCompile(`(\w+)\s*[:=]\s*%[vsdqxXeEfFgGpbcU]`)
+})
 
 func parseFormat(format string, args []any) []any {
 	fallback := func() []any { return []any{"msg", fmt.Sprintf(format, args...)} }
-	matches := keyValuePattern.FindAllStringSubmatchIndex(format, -1)
+	matches := keyValuePattern().FindAllStringSubmatchIndex(format, -1)
 	if len(matches) == 0 || len(matches) != len(args) {
 		return fallback()
 	}

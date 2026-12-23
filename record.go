@@ -3,37 +3,38 @@ package log
 import (
 	"fmt"
 	"os"
-	"slices"
 	"strings"
 	"time"
 )
-
-// getCurrentLogChannel returns the active record channel, nil when detached
-func (l *Logger) getCurrentLogChannel() chan logRecord {
-	ch, _ := l.state.ActiveLogChannel.Load().(chan logRecord)
-	return ch
-}
 
 // getFlags returns the cached default record flags
 func (l *Logger) getFlags() int64 {
 	return l.state.Flags.Load()
 }
 
-// sendLogRecord never waits for queue capacity or I/O. The short read lock
-// ensures Stop cannot finish draining while a producer still holds the old queue.
-func (l *Logger) sendLogRecord(record logRecord) {
-	l.sendMu.RLock()
-	defer l.sendMu.RUnlock()
-	if l.state.LoggerDisabled.Load() {
-		l.handleFailedSend()
+// newRecord makes a record stamped now, with a copy of args
+func newRecord(flags, level int64, args []any) *logRecord {
+	return new(logRecord).fill(flags, level, args)
+}
+
+// fill stamps an empty record now and gives it a copy of args
+func (r *logRecord) fill(flags, level int64, args []any) *logRecord {
+	r.TimeStamp, r.Flags, r.Level = time.Now(), flags, level
+	r.Args = append(r.Args, args...)
+	return r
+}
+
+// sendLogRecord queues record, which it takes over, or counts it as dropped.
+// It never waits, for queue capacity or I/O.
+func (l *Logger) sendLogRecord(record *logRecord) {
+	r := l.state.run.Load()
+	if r != nil && !l.state.LoggerDisabled.Load() && r.push(record) {
 		return
 	}
-	ch := l.getCurrentLogChannel()
-	select {
-	case ch <- record:
-	default:
-		l.handleFailedSend()
+	if r != nil {
+		r.free(record)
 	}
+	l.handleFailedSend()
 }
 
 // handleFailedSend increments drop counters
@@ -46,20 +47,19 @@ func (l *Logger) handleFailedSend() {
 // gate. Every exported logging method calls it itself, so a trace starts at
 // that method's caller.
 func (l *Logger) emit(ctx Context, flags, level, depth int64, args []any) {
-	var trace string
-	if depth > 0 {
-		const skipTrace = 3 // getTrace, emit and the exported entry point
-		trace = getTrace(depth, skipTrace)
+	// A record a full queue will refuse costs no trace, time or copy
+	r := l.state.run.Load()
+	if r == nil || r.refuses(r.tail.Load()) {
+		l.handleFailedSend()
+		return
 	}
-
-	l.sendLogRecord(logRecord{
-		Ctx:       ctx,
-		Flags:     flags,
-		TimeStamp: time.Now(),
-		Level:     level,
-		Trace:     trace,
-		Args:      slices.Clone(args),
-	})
+	record := r.record().fill(flags, level, args)
+	record.Ctx = ctx
+	if depth > 0 {
+		const skipTrace = 3 // callers, emit and the exported entry point
+		record.pcs = callers(record.pcs, depth, skipTrace)
+	}
+	l.sendLogRecord(record)
 }
 
 // internalLog reports logger diagnostics to the registered handler, or to

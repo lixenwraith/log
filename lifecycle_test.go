@@ -1,6 +1,7 @@
 package log
 
 import (
+	"os"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -17,6 +18,7 @@ func TestStartStopLifecycle(t *testing.T) {
 	mustNoErr(t, logger.Stop(), "Stop")
 	isFalse(t, logger.state.Started.Load(), "Started after Stop")
 	isTrue(t, logger.state.ProcessorExited.Load(), "Stop must join the processor")
+	isTrue(t, logger.state.run.Load().ring == nil, "a stopped logger holds no queue")
 
 	mustNoErr(t, logger.Start(), "restart")
 	isTrue(t, logger.state.Started.Load(), "Started after restart")
@@ -114,6 +116,90 @@ func TestRecordsDuringARestartCountAsDropped(t *testing.T) {
 	l.Info("while stopped")
 	equal(t, l.Dropped(), uint64(1), "a stopped logger counts nothing")
 	mustNoErr(t, l.Shutdown(time.Second), "Shutdown")
+}
+
+// hostValue runs the host's code as it is formatted
+type hostValue func()
+
+func (v hostValue) String() string { v(); return "host" }
+
+// As the host's code runs, a value's method, a console writer or an error
+// handler, the records ahead are in the file: code that stalls, or ends the
+// process, takes none with it
+func TestRecordsAreInTheFileBeforeHostCodeRuns(t *testing.T) {
+	for _, host := range []string{"value", "console", "error handler"} {
+		t.Run(host, func(t *testing.T) {
+			l, dir := NewLogger(), t.TempDir()
+			c := DefaultConfig()
+			c.EnableConsole, c.EnableFile, c.Directory = host == "console", true, dir
+			mustNoErr(t, l.ApplyConfig(c), "ApplyConfig") // not started: the test is the processor
+			defer l.Shutdown()
+			q, file := ownQueue(l, 10), l.openFile().Name()
+			var seen string
+			look := func() {
+				data, err := os.ReadFile(file)
+				noErr(t, err, "read")
+				seen = string(data)
+			}
+			l.watch.checkedAt = time.Now().Add(time.Hour) // no path check but the third record's
+			for _, msg := range []string{"first", "second"} {
+				l.sendLogRecord(newRecord(l.getFlags(), LevelInfo, []any{msg}))
+			}
+			third := newRecord(l.getFlags(), LevelInfo, []any{"third"})
+			switch host {
+			case "value":
+				third.Args[0] = hostValue(look)
+			case "console":
+				l.SetConsoleWriter(writerFunc(func(p []byte) (int, error) {
+					if string(p) == "third\n" {
+						look()
+					}
+					return len(p), nil
+				}))
+			case "error handler": // the third record is due a path check, which finds a directory
+				third.TimeStamp = l.watch.checkedAt.Add(pathCheckInterval)
+				mustNoErr(t, os.Rename(file, file+".1"), "mv")
+				mustNoErr(t, os.Mkdir(file, 0o700), "mkdir")
+				file += ".1"
+				l.SetErrorHandler(func(string) { look() })
+			}
+			l.sendLogRecord(third)
+			l.sendLogRecord(newRecord(l.getFlags(), LevelInfo, []any{"fourth"}))
+			l.processRecords(q, true)
+			equal(t, seen, "first\nsecond\n", "file as the host's code ran")
+		})
+	}
+}
+
+// A processor that the host's code panicked takes no record any more: those it
+// held, those queued and those that follow are dropped, the one under way apart,
+// and neither Flush nor Shutdown waits
+func TestFaultDropsWhatNobodyWillWrite(t *testing.T) {
+	for host, dropped := range map[string]uint64{"console writer": 3, "error handler": 4} {
+		l := NewLogger()
+		c := DefaultConfig()
+		c.EnableConsole, c.EnableFile, c.Directory = host == "console writer", host == "error handler", t.TempDir()
+		mustNoErr(t, l.ApplyConfig(c), "ApplyConfig")
+		l.SetConsoleWriter(writerFunc(func([]byte) (int, error) { panic(host) }))
+		var run func()
+		l.SetSpawn(func(fn func()) { run = func() { defer func() { _ = recover() }(); fn() } })
+		mustNoErr(t, l.Start(), "Start deferred processor")
+		for range 3 {
+			l.Info("queued")
+		}
+		if file := l.openFile(); file != nil { // the three are one batch, whose write fails
+			noErr(t, file.Close(), "close")
+			l.SetErrorHandler(func(string) { panic(host) })
+		}
+		run()
+		l.Info("later")
+		equal(t, l.Dropped(), dropped, "dropped, "+host)
+		errContains(t, l.Flush(time.Minute), "processor stopped", "Flush")
+		l.SetErrorHandler(func(string) {})
+		_ = l.Shutdown(time.Minute) // the closed file's error
+		r := l.state.run.Load()
+		isTrue(t, r.ring == nil && r.spares.Load() == nil, "a processor that ended keeps no queue")
+	}
 }
 
 // TestLoggingOnStoppedLogger verifies records submitted while stopped are discarded.

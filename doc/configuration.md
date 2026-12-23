@@ -58,9 +58,9 @@ Each entry is `key` (type, default).
   - `retention_period_hrs` (float64, `0`, restart): delete archives older than this; 0 disables
   - `retention_check_mins` (float64, `60`, restart): retention check interval, at least one second, and positive while retention is on
 - Timing
-  - `buffer_size` (int64, `1024`, restart): queue capacity in records
+  - `buffer_size` (int64, `1024`, restart): queue capacity in records; a place takes 8 to 16 bytes while empty, a few hundred while a record waits there
   - `flush_interval_ms` (int64, `100`, restart): sync interval; Stop's default timeout is twice this
-  - `enable_periodic_sync` (bool, `true`): sync each flush interval when the file was written since its last sync
+  - `enable_periodic_sync` (bool, `true`): sync the file a flush interval after a write that no sync has followed
   - `disk_check_interval_ms` (int64, `5000`, restart): base interval of the disk limit checks, within the two bounds below
   - `enable_adaptive_interval` (bool, `true`, restart): lengthen the disk check interval under a low record rate, shorten it under a high one
   - `min_check_interval_ms` (int64, `100`), `max_check_interval_ms` (int64, `60000`): restart; the bounds of the adaptive interval

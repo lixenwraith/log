@@ -21,8 +21,8 @@ type State struct {
 	Flags      atomic.Int64
 	TraceDepth atomic.Int64
 
-	// Flushing state
-	flushRequestChan chan flushRequest // per processor; published under sendMu
+	// The processor and its queue, nil before the first Start
+	run atomic.Pointer[run]
 
 	// Outputs
 	CurrentFile  atomic.Value // stores *os.File
@@ -33,9 +33,6 @@ type State struct {
 	EarliestFileTime atomic.Value // stores time.Time for retention
 
 	// Log state
-	ActiveLogChannel atomic.Value  // stores chan logRecord
-	ProcStop         atomic.Value  // stores chan struct{}, closed to signal exit
-	ProcDone         atomic.Value  // stores chan struct{}, closed by the processor
 	DroppedLogs      atomic.Uint64 // Counter for logs dropped since last heartbeat
 	TotalDroppedLogs atomic.Uint64 // Counter for total logs dropped since logger start
 
