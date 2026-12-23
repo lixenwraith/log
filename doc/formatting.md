@@ -58,14 +58,14 @@ Rules apply in the order added; the first that matches a rune decides it. A rule
 
 A configured sanitizer is immutable: `Sanitize` and `AppendSanitize` are safe for concurrent use, and `Sanitize` returns its input without allocating when no rule matches. Malformed UTF-8 is replaced before the rules run, so stripping cannot join invalid fragments into a control rune; a sanitizer without rules preserves bytes.
 
-`NewSerializer(format, s)` writes values for a format: `WriteString` sanitizes and then quotes as the format needs, `WriteNumber`, `WriteBool`, `WriteNil`, `WriteComplex`, and `WriteJSON`, which marshals with `encoding/json` and sanitizes every string in the result, object keys included.
+`NewSerializer(format, s)` writes values for a format: `WriteString` sanitizes and then quotes as the format needs, `WriteBytes` does the same for a byte slice, without an allocation for a clean one, `WriteNumber`, `WriteBool`, `WriteNil`, `WriteComplex`, and `WriteJSON`, which marshals with `encoding/json` and sanitizes every string in the result, object keys included. Beside `txt`, `json` and `raw`, the format `bare` is txt without its quotes, for a field its place marks.
 
 ## Transport Escaping
 
 The sanitizer transforms content; the txt and json formats then apply one transport quoting whatever the policy, so a value can never break its record. A quoted string escapes `"`, `\`, control characters and the line separators U+2028 and U+2029 as JSON escapes them, and replaces each malformed byte with U+FFFD; other multi-byte UTF-8 passes unescaped.
 
 - `json`: every string is quoted, keys and custom timestamp layouts included, so the output is always valid JSON
-- `txt`: a value or key that is empty, or holds spaces, quotes, shell or syntax characters, or non-printable runes (U+FFFD included), is quoted, so a quoted txt value is a valid JSON string. The timestamp and trace are never quoted, and have their backslashes, control characters and line separators escaped the same way. A txt record is one line
+- `txt`: a value or key that is empty, or holds spaces, quotes, shell or syntax characters, or non-printable runes (U+FFFD included), is quoted, so a quoted txt value is a valid JSON string. The timestamp and trace are written `bare`: never quoted, their backslashes, control characters and line separators escaped the same way. A txt record is one line
 - `raw`: no transport encoding; the policy's output is written as it is
 
 Policies over the transport, shown for json and alike for txt:

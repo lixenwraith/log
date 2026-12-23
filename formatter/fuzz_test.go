@@ -55,10 +55,24 @@ func FuzzFormatTextPolicy(f *testing.F) {
 		f.Add(s, s, s)
 	}
 	// Whatever the policy a txt record holds no control rune or line separator
-	// but its terminator; under PolicyTxt no other non-printable rune either
+	// but its terminator; under PolicyTxt no other non-printable rune either. In
+	// any format a record's bytes do not depend on those before it in the buffer
 	f.Fuzz(func(t *testing.T, value, key, layout string) {
-		for _, policy := range []sanitizer.PolicyPreset{sanitizer.PolicyTxt, sanitizer.PolicyRaw} {
-			fm := New(sanitizer.New().Policy(policy)).Type("txt").TimestampFormat(layout).ContextKeys(key, key)
+		for _, policy := range []sanitizer.PolicyPreset{sanitizer.PolicyTxt, sanitizer.PolicyRaw, sanitizer.PolicyShell} {
+			fm := New(sanitizer.New().Policy(policy)).TimestampFormat(layout)
+			for _, format := range []string{"raw", "txt", "json"} {
+				for _, flags := range []int64{FlagRaw, FlagShowTimestamp, FlagNoTimestamp | FlagNoLevel, FlagDefault | FlagKV} {
+					args := []any{key, value, 1}
+					alone := fm.Type(format).AppendFormat(nil, flags, testStamp, 0, "", args)
+					if after := fm.AppendFormat([]byte("before\n"), flags, testStamp, 0, "", args); string(after) != "before\n"+string(alone) {
+						t.Fatalf("%s %s flags %b: %q alone, %q after another", policy, format, flags, alone, after)
+					}
+				}
+			}
+			if policy == sanitizer.PolicyShell {
+				continue
+			}
+			fm.Type("txt").ContextKeys(key, key)
 			out := fm.AppendFormatCtx(nil, Context{Tag: value}, FlagDefault|FlagKV, testStamp, 0, value, []any{key, value})
 			if !bytes.HasSuffix(out, []byte{'\n'}) {
 				t.Fatal("missing terminator")
