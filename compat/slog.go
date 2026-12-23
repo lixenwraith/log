@@ -38,7 +38,8 @@ func (h *SlogHandler) Handle(_ context.Context, r slog.Record) error {
 	if r.Time.IsZero() {
 		flags |= log.FlagNoTimestamp
 	}
-	args := make([]any, 0, 2+len(h.attrs)+2*r.NumAttrs())
+	var room [16]any // on the stack: the logger copies what it queues
+	args := slices.Grow(room[:0], 2+len(h.attrs)+2*r.NumAttrs())
 	args = append(append(args, "msg", r.Message), h.attrs...)
 	r.Attrs(func(a slog.Attr) bool {
 		args = appendSlogAttr(args, h.group, a)
