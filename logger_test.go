@@ -340,3 +340,26 @@ func TestLoggerWrite(t *testing.T) {
 		t.Error("Write must not append a trailing newline")
 	}
 }
+
+// WriteLines writes after what was logged before it, rotating like any record,
+// and refuses where nothing would write: no file output, or no processor
+func TestWriteLinesKeepsItsPlaceAndRefusesWithoutAWriter(t *testing.T) {
+	l := NewLogger()
+	mustErr(t, l.WriteLines([]byte("x\n")), "before ApplyConfig")
+	c := DefaultConfig()
+	mustNoErr(t, l.ApplyConfig(c), "ApplyConfig")
+	mustNoErr(t, l.Start(), "Start")
+	mustErr(t, l.WriteLines([]byte("x\n")), "without file output")
+	c.EnableConsole, c.EnableFile, c.Directory, c.MaxSizeKB = false, true, t.TempDir(), 1
+	mustNoErr(t, l.ApplyConfig(c), "file output")
+	l.Write(strings.Repeat("a", 599) + "\n")
+	mustNoErr(t, l.WriteLines([]byte(strings.Repeat("b", 299)+"\n")), "WriteLines")
+	mustNoErr(t, l.WriteLines([]byte(strings.Repeat("c", 599)+"\n")), "past the size")
+	equal(t, readLog(t, c.Directory), strings.Repeat("c", 599)+"\n", "the file after a rotation")
+	equal(t, countLogFiles(t, c.Directory), 2, "files")
+	contains(t, readAllLogs(t, c.Directory), "a\nb", "the record, then the lines")
+	mustNoErr(t, l.Stop(), "Stop")
+	mustErr(t, l.WriteLines([]byte("x\n")), "stopped")
+	mustNoErr(t, l.Shutdown(), "Shutdown")
+	mustErr(t, l.WriteLines([]byte("x\n")), "shut down")
+}

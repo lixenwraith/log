@@ -59,6 +59,9 @@ func frameName(pc uintptr) string {
 	return name
 }
 
+// errNoFile is a write's error where a failed rotation left no file
+var errNoFile = fmtErrorf("no log file could be opened")
+
 // fmtErrorf wraps fmt.Errorf with a "log: " prefix
 func fmtErrorf(format string, args ...any) error {
 	if !strings.HasPrefix(format, "log: ") {

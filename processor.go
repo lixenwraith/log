@@ -2,6 +2,7 @@ package log
 
 import (
 	"io"
+	"os"
 	"time"
 
 	"github.com/lixenwraith/log/formatter"
@@ -65,6 +66,10 @@ func (l *Logger) processLogs(r *run) {
 
 		case request := <-r.flush:
 			l.handleFlushRequest(r.queue, request)
+
+		case request := <-r.lines:
+			l.processRecords(r.queue, true) // those logged before it
+			request.done <- l.writeLines(request.data)
 
 		case <-timers.retentionChan:
 			l.handleRetentionCheck()
@@ -154,7 +159,7 @@ func (l *Logger) processLogRecord(record *logRecord) {
 	)
 	failed := c.EnableConsole && !l.writeConsole(c, record.Level, b.buf[start:])
 	if toFile {
-		start, toFile = l.makeRoom(c, start, record.TimeStamp)
+		start, toFile = l.makeRoom(c, start, len(b.buf), record.TimeStamp)
 	}
 
 	switch {
@@ -208,18 +213,18 @@ func (l *Logger) writeConsole(c *Config, level int64, record []byte) bool {
 	return err == nil
 }
 
-// makeRoom rotates the file when the record at start, the last of the batch and
-// stamped at, would take it past its size; the records before it are written
-// first. It returns where the record starts now, and whether there is a file
-// for it.
-func (l *Logger) makeRoom(c *Config, start int, at time.Time) (int, bool) {
+// makeRoom rotates the file when the record from start to end of the batch, its
+// last and stamped at, would take it past its size; the records before it are
+// written first. It returns where the record starts now, and whether there is a
+// file for it.
+func (l *Logger) makeRoom(c *Config, start, end int, at time.Time) (int, bool) {
 	b, w := &l.batch, &l.watch
 	maxSize := c.MaxSizeKB * sizeMultiplier
 	// Decided on the size read from the file, which an external edit makes
 	// stale; an empty file is never rotated
 	fits := func() bool {
 		size := l.state.CurrentSize.Load()
-		return maxSize <= 0 || size+int64(start) == 0 || size+int64(len(b.buf)) <= maxSize
+		return maxSize <= 0 || size+int64(start) == 0 || size+int64(end) <= maxSize
 	}
 	file := l.openFile()
 	if file != nil && fits() {
@@ -234,7 +239,7 @@ func (l *Logger) makeRoom(c *Config, start int, at time.Time) (int, bool) {
 		record := b.buf[start:]
 		b.buf = b.buf[:start]
 		l.writeBatch()
-		b.buf, start = append(b.buf, record...), 0
+		b.buf, start, end = append(b.buf, record...), 0, len(record)
 	}
 	if l.openFile() != nil {
 		l.checkLogPath(at)
@@ -251,27 +256,36 @@ func (l *Logger) makeRoom(c *Config, start int, at time.Time) (int, bool) {
 	return start, l.openFile() != nil
 }
 
-// writeBatch writes the batch to the file and counts its records. What a failed
-// write leaves is tried once more after a disk check, which may make room for
-// it: records still not whole in the file are dropped.
+// writeBatch writes the batch to the file
 func (l *Logger) writeBatch() {
-	buf, marks, w := l.batch.buf, l.batch.marks, &l.watch
-	at := 0 // the next byte of buf to write
+	buf, marks := l.batch.buf, l.batch.marks
 	if len(marks) == 0 {
 		return
 	}
 	// Emptied first: whatever faults below, no record is written twice
 	l.batch = batch{buf: buf[:0], marks: marks[:0]}
+	l.writeRecords(buf, marks)
+}
 
+// writeRecords writes the records marked in buf to the file and counts them.
+// What a failed write leaves is tried once more after a disk check, which may
+// make room for it: records still not whole in the file are dropped, lines
+// asked after are cut off it again, and the error is why.
+func (l *Logger) writeRecords(buf []byte, marks []mark) (err error) {
+	w := &l.watch
+	at := 0        // the next byte of buf to write
 	defer func() { // also where the host's error handler faults
 		w.torn = w.torn || len(marks) > 0 && at > marks[0].start
-		for range marks {
-			l.handleFailedSend()
+		for _, m := range marks {
+			if !m.asked {
+				l.handleFailedSend()
+			}
 		}
 	}()
 	for try := 0; try < 2 && len(marks) > 0; try++ {
 		file := l.openFile()
 		if file == nil {
+			err = errNoFile
 			break
 		}
 		if w.counted != file { // another one, where a record torn in the last starts over
@@ -287,7 +301,8 @@ func (l *Logger) writeBatch() {
 		if ended { // the torn line, in the same write; a frame of Write's gets no byte
 			out = append([]byte{'\n'}, out...)
 		}
-		n, err := file.Write(out)
+		var n int
+		n, err = file.Write(out)
 		at += n
 		if n > 0 {
 			w.torn = false
@@ -296,15 +311,58 @@ func (l *Logger) writeBatch() {
 			}
 		}
 		marks = l.countWritten(n, marks, at)
-		if err == nil || try > 0 { // told and looked at once
+		if err == nil || len(marks) == 0 {
 			break
 		}
-		l.internalLog("failed to write to log file: %v\n", err)
+		asked := marks[0].asked
+		if try > 0 { // told and looked at once
+			if asked && l.takeBack(file, int64(at)) {
+				at = 0
+			}
+			break
+		}
+		if !asked {
+			l.internalLog("failed to write to log file: %v\n", err)
+		}
 		l.performDiskCheck()
 	}
 	if l.load.bytes > reactiveCheckThresholdBytes {
 		l.performDiskCheck()
 	}
+	return err
+}
+
+// writeLines writes data in a write of its own, or says why the file has none of it
+func (l *Logger) writeLines(data []byte) error {
+	now := time.Now()
+	if now.Sub(l.watch.checkedAt) >= pathCheckInterval {
+		l.checkLogPath(now)
+	}
+	// Its caller tries again, and finds the room as soon as there is some
+	if !l.state.DiskStatusOK.Load() && !l.performDiskCheck() {
+		return fmtErrorf("log directory full or disk space low")
+	}
+	if _, ok := l.makeRoom(l.getConfig(), 0, len(data), now); !ok {
+		return errNoFile
+	}
+	if err := l.writeRecords(data, []mark{{end: len(data), line: true, counted: true, asked: true}}); err != nil {
+		return fmtErrorf("failed to write to log file: %w", err)
+	}
+	return nil
+}
+
+// takeBack cuts off file the n bytes that a failed write left at its end, and
+// reports whether it did: not where the size says another program wrote there
+func (l *Logger) takeBack(file *os.File, n int64) bool {
+	size := l.state.CurrentSize.Load()
+	info, err := file.Stat()
+	if err != nil || info.Size() != size || file.Truncate(size-n) != nil {
+		return false
+	}
+	l.state.CurrentSize.Add(-n)
+	l.load.bytes -= n
+	l.dir.wrote -= n
+	return true
 }
 
 // countWritten accounts for n bytes written, up to byte at of the batch, and

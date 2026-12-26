@@ -91,6 +91,60 @@ func TestStressLifecycleAccounting(t *testing.T) {
 	equal(t, l.state.TotalLogsProcessed.Load()+l.state.TotalDroppedLogs.Load(), uint64(workers*perWorker), "every attempted enqueue processed or dropped")
 }
 
+// However the processor stops and restarts meanwhile, every call of WriteLines
+// is answered, and truly: what it said is in the file is there, once, and what
+// it refused is not
+func TestStressWriteLinesAnswersTruly(t *testing.T) {
+	const workers, perWorker = 8, 500
+	l := NewLogger()
+	c := DefaultConfig()
+	c.EnableConsole, c.EnableFile, c.Directory = false, true, t.TempDir()
+	c.MaxSizeKB, c.MaxTotalSizeKB, c.MinDiskFreeKB = 0, 0, 0
+	mustNoErr(t, l.ApplyConfig(c), "apply")
+	mustNoErr(t, l.Start(), "start")
+	var written [workers * perWorker]bool
+	var wg, calls sync.WaitGroup
+	for worker := range workers {
+		calls.Go(func() {
+			for i := range perWorker {
+				id := worker*perWorker + i
+				if written[id] = l.WriteLines([]byte(strconv.Itoa(id)+"\n")) == nil; !written[id] {
+					time.Sleep(100 * time.Microsecond) // refused at once while it is stopped
+				}
+			}
+		})
+	}
+	done := make(chan struct{})
+	wg.Go(func() {
+		for i := 0; ; i++ {
+			select {
+			case <-done:
+				return
+			default:
+			}
+			noErr(t, l.Stop(time.Second), "stop")
+			noErr(t, l.Start(), "start")
+			noErr(t, l.ApplyConfigString(fmt.Sprintf("buffer_size=%d", 2+2*(i%2))), "reconfigure")
+			time.Sleep(time.Millisecond)
+		}
+	})
+	calls.Wait()
+	close(done)
+	wg.Wait()
+	mustNoErr(t, l.Shutdown(5*time.Second), "shutdown")
+	seen, n := assertUniqueRecords(t, readLog(t, c.Directory), workers*perWorker), 0
+	for id, w := range written {
+		if w {
+			n++
+		}
+		if seen[id] != w {
+			t.Fatalf("record %d: answered %v, in the file %v", id, w, seen[id])
+		}
+	}
+	isTrue(t, n > 0, "some were written")
+	equal(t, l.Dropped(), uint64(0), "dropped")
+}
+
 func TestStressRotationPreservesRecords(t *testing.T) {
 	const total = 4096
 	l := NewLogger()

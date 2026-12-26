@@ -259,6 +259,7 @@ func (l *Logger) startLocked() error {
 		stop:  make(chan struct{}),
 		done:  make(chan struct{}),
 		flush: make(chan flushRequest, 1),
+		lines: make(chan linesRequest),
 	}
 	l.processorErr = nil
 	// The processor checks the limits as it starts, and reports a failure
@@ -373,6 +374,44 @@ func (l *Logger) Flush(timeout time.Duration) error {
 		return fmtErrorf("processor stopped during flush")
 	case <-timer.C:
 		return fmtErrorf("timeout waiting for flush confirmation (%v)", timeout)
+	}
+}
+
+// WriteLines writes data to the file, whole lines as they are, after the records
+// logged before it, and returns once the file has them, or with why it has none:
+// they are then the caller's to write again, and not counted as dropped. The disk
+// has them at the next sync. It waits on the processor, so an error handler or a
+// console writer must not call it.
+func (l *Logger) WriteLines(data []byte) error {
+	if !l.state.IsInitialized.Load() || l.state.ShutdownCalled.Load() {
+		return fmtErrorf("logger not initialized or already shut down")
+	}
+	if !l.state.Started.Load() {
+		return fmtErrorf("logger not started")
+	}
+	r := l.state.run.Load()
+	if !l.getConfig().EnableFile {
+		return fmtErrorf("file output is not enabled")
+	}
+	if len(data) == 0 {
+		return nil
+	}
+	request := linesRequest{data: data, done: make(chan error, 1)}
+	select {
+	case r.lines <- request:
+	case <-r.done:
+		return fmtErrorf("processor stopped before the write")
+	}
+	select {
+	case err := <-request.done:
+		return err
+	case <-r.done:
+	}
+	select { // answered before it stopped
+	case err := <-request.done:
+		return err
+	default:
+		return fmtErrorf("processor stopped during the write")
 	}
 }
 
