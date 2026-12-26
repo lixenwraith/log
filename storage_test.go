@@ -723,3 +723,24 @@ func TestFollowsRemovedLogFileWhileDiskLow(t *testing.T) {
 	_, err := os.Stat(path)
 	mustNoErr(t, err, "path")
 }
+
+// WriteLines looks at a low disk at each call, where a record is dropped until
+// the next check: a caller trying again finds the room as soon as there is some
+func TestWriteLinesFindsRoomAtOnce(t *testing.T) {
+	l := NewLogger()
+	c := DefaultConfig()
+	c.EnableConsole, c.EnableFile, c.Directory = false, true, t.TempDir()
+	c.MinDiskFreeKB = 1 << 40
+	c.DiskCheckIntervalMs, c.EnableAdaptiveInterval = 60000, false
+	l.SetErrorHandler(func(string) {})
+	mustNoErr(t, l.ApplyConfig(c), "ApplyConfig")
+	mustNoErr(t, l.Start(), "Start")
+	t.Cleanup(func() { _ = l.Shutdown() })
+	for range 3 {
+		errContains(t, l.WriteLines([]byte("refused\n")), "disk space low", "without room")
+	}
+	mustNoErr(t, l.ApplyConfigString("min_disk_free_kb=0"), "make room")
+	mustNoErr(t, l.WriteLines([]byte("written\n")), "with room")
+	equal(t, readLog(t, c.Directory), "written\n", "the file")
+	equal(t, l.Dropped(), uint64(0), "dropped")
+}

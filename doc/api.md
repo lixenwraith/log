@@ -26,6 +26,7 @@ Arguments are kept as positional values, a JSON array in JSON format, except by 
 - `LogStructured(level int64, message string, fields map[string]any)`: in JSON, `"message"` and the marshaled `"fields"` object
 - `LogKV(level int64, args ...any)`: alternating keys and values, a JSON object, traced `trace_depth` frames
 - `Write(args ...any)`: the arguments space-separated, bypassing format and sanitization, without a newline
+- `WriteLines(data []byte) error`: whole lines to the file alone, as they are, in a write of their own after the records queued before the call; it returns once the file has them, or with why it has none: they are then the caller's to write again, and not counted as dropped. A disk found low is looked at anew at each call. They reach the disk at the next sync, as any record
 - `LogContext(ctx Context, flags, level, depth int64, args ...any)`: explicit context, flags, level and depth
 
 ## Filtering and Context
@@ -84,4 +85,4 @@ Logger methods are safe for concurrent use. Lifecycle and configuration changes 
 
 Emission copies the argument slice, and `LogStructured` the top-level fields map. Referenced values (byte slices, nested maps and slices, pointers, Stringers, custom marshalers) stay the caller's: keep them unchanged until a successful `Flush` or `Stop`, or pass a snapshot. Do not change a `Config` while `ApplyConfig` reads it.
 
-Builders and standalone formatter or sanitizer configuration are not synchronized; finish configuring before sharing. `SetSpawn` launchers must start the function asynchronously and return promptly. Error handlers and console writers must return promptly and must not call lifecycle or configuration methods or `Flush`.
+Builders and standalone formatter or sanitizer configuration are not synchronized; finish configuring before sharing. `SetSpawn` launchers must start the function asynchronously and return promptly. Error handlers and console writers must return promptly and must not call lifecycle or configuration methods, `Flush` or `WriteLines`.

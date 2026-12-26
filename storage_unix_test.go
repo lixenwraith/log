@@ -417,3 +417,50 @@ func TestShortWriteLosesOnlyWhatFindsNoRoom(t *testing.T) {
 		}
 	}
 }
+
+// An answer of WriteLines is what the file holds, wherever a full disk cuts the
+// write: nil and every line whole, or an error and none of them, which a second
+// call then writes. A line an earlier process left torn is ended first, and
+// lines refused count as no drop.
+func TestWriteLinesAnswersForWhatTheFileHolds(t *testing.T) {
+	var limit syscall.Rlimit
+	mustNoErr(t, syscall.Getrlimit(syscall.RLIMIT_FSIZE, &limit), "limit")
+	free := limit
+	setRoom := func(l syscall.Rlimit) { noErr(t, syscall.Setrlimit(syscall.RLIMIT_FSIZE, &l), "set limit") }
+	defer setRoom(free)
+
+	const data = "one\ntwo\nthree\n"
+	for _, before := range []string{"", "whole\n", "whole\ntorn"} {
+		ended := before
+		if strings.HasSuffix(before, "torn") {
+			ended += "\n"
+		}
+		for size := len(before); size <= len(ended+data); size++ {
+			ctx := fmt.Sprintf("%q cut to %d bytes", ended+data, size)
+			l := NewLogger()
+			c := DefaultConfig()
+			c.EnableConsole, c.EnableFile, c.Directory = false, true, t.TempDir()
+			path := filepath.Join(c.Directory, "log.log")
+			mustNoErr(t, os.WriteFile(path, []byte(before), 0o600), "file")
+			mustNoErr(t, l.ApplyConfig(c), "ApplyConfig")
+			mustNoErr(t, l.Start(), "Start")
+			limit.Cur = 0
+			for range size {
+				limit.Cur++ // its type is not the same everywhere
+			}
+			setRoom(limit)
+			err := l.WriteLines([]byte(data))
+			setRoom(free)
+			got := readLog(t, c.Directory)
+			if err != nil {
+				isTrue(t, got == before || got == ended, ctx+": the file after a refusal")
+				mustNoErr(t, l.WriteLines([]byte(data)), ctx+": with room")
+				got = readLog(t, c.Directory)
+			}
+			equal(t, err == nil, size == len(ended+data), ctx+": taken at once")
+			equal(t, got, ended+data, ctx)
+			equal(t, l.Dropped(), uint64(0), ctx+": dropped")
+			mustNoErr(t, l.Shutdown(time.Second), "Shutdown")
+		}
+	}
+}

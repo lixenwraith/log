@@ -32,6 +32,7 @@ type run struct {
 	stop  chan struct{} // closed by Stop, after the queue
 	done  chan struct{} // closed by the processor as it exits
 	flush chan flushRequest
+	lines chan linesRequest
 }
 
 // TimerSet holds all timers used in processLogs
@@ -76,6 +77,7 @@ type mark struct {
 	line       bool // it starts a line: not one of Write's
 	counted    bool // one more processed: not a heartbeat
 	failed     bool // the console did not take it: dropped, though the file has it
+	asked      bool // of WriteLines, whose caller is told: not counted as dropped
 }
 
 // diskLoad is what was written since the last disk check that passed
@@ -103,5 +105,11 @@ type sink struct {
 // flushRequest belongs to one processor generation; the buffered reply permits
 // completion even when the caller has already timed out.
 type flushRequest struct {
+	done chan error
+}
+
+// linesRequest is a call of WriteLines, which waits for done
+type linesRequest struct {
+	data []byte
 	done chan error
 }
